@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -27,7 +28,7 @@ func NewInspector(runner exec.CommandRunner) *Inspector {
 	}
 }
 
-func (h *Inspector) Inspect(ctx context.Context, managedConfPath string, repoCfg domain.RepositoryConfig) (domain.HostFacts, error) {
+func (h *Inspector) Inspect(ctx context.Context, managedConfPath string, repoCfg domain.RepositoryConfig, pgFacts domain.PostgresFacts) (domain.HostFacts, error) {
 	facts := domain.HostFacts{
 		OSFamily:   detectOSFamily(),
 		PkgManager: "apt",
@@ -71,14 +72,39 @@ func (h *Inspector) Inspect(ctx context.Context, managedConfPath string, repoCfg
 		facts.SecretConfigState.InspectionError = err.Error()
 	}
 
-	// 3. Resolve secret source state in I/O boundary (Never exposes plaintext in domain model)
+	// 3. Inspect PostgreSQL conf.d fragment (/etc/postgresql/<ver>/<cluster>/conf.d/99-pgsafe.conf)
+	if pgFacts.ConfigFile != "" {
+		confDir := filepath.Dir(pgFacts.ConfigFile)
+		confdDir := filepath.Join(confDir, "conf.d")
+
+		if hasActiveIncludeDir(pgFacts.ConfigFile) {
+			targetConfPath := filepath.Join(confdDir, "99-pgsafe.conf")
+			facts.PostgresConfigState.Path = targetConfPath
+
+			if exists, content, hash, owner, group, perms, err := inspectFile(targetConfPath); exists {
+				facts.PostgresConfigState.Exists = true
+				facts.PostgresConfigState.Content = content
+				facts.PostgresConfigState.Hash = hash
+				facts.PostgresConfigState.Owner = owner
+				facts.PostgresConfigState.Group = group
+				facts.PostgresConfigState.Permissions = perms
+				if err != nil {
+					facts.PostgresConfigState.InspectionError = err.Error()
+				}
+			} else if err != nil {
+				facts.PostgresConfigState.InspectionError = err.Error()
+			}
+		}
+	}
+
+	// 4. Resolve secret source state in I/O boundary (Never exposes plaintext in domain model)
 	envGetter := h.EnvGetter
 	if envGetter == nil {
 		envGetter = os.Getenv
 	}
 	facts.SecretSource = resolveSecretSources(envGetter, existingSecretContent, repoCfg)
 
-	// 4. Inspect systemd services and timers
+	// 5. Inspect systemd services and timers
 	runner := h.Runner
 	if runner == nil {
 		runner = exec.Runner{}
@@ -90,6 +116,25 @@ func (h *Inspector) Inspect(ctx context.Context, managedConfPath string, repoCfg
 	facts.SystemdState.DiffTimer = inspectUnit(ctx, runner, "pgsafe-backup-diff.timer")
 
 	return facts, nil
+}
+
+func hasActiveIncludeDir(confPath string) bool {
+	content, err := os.ReadFile(confPath)
+	if err != nil {
+		return false
+	}
+
+	lines := strings.Split(string(content), "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "include_dir") && strings.Contains(line, "conf.d") {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveSecretSources(envGetter func(string) string, existingContent string, repoCfg domain.RepositoryConfig) domain.SecretSourceState {

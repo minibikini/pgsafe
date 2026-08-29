@@ -9,21 +9,31 @@ type Facts struct {
 	Recovery   RecoveryFacts   `json:"recovery"`
 }
 
+type SettingSourceFact struct {
+	Name       string `json:"name"`
+	Value      string `json:"value"`
+	Source     string `json:"source"`
+	SourceFile string `json:"source_file,omitempty"`
+	SourceLine int    `json:"source_line,omitempty"`
+}
+
 type PostgresFacts struct {
-	Running          bool   `json:"running"`
-	Inspectable      bool   `json:"inspectable,omitempty"`
-	Version          string `json:"version,omitempty"`
-	MajorVersion     int    `json:"major_version,omitempty"`
-	SystemIdentifier string `json:"system_identifier,omitempty"`
-	ConfigFile       string `json:"config_file,omitempty"`
-	ClusterName      string `json:"cluster_name,omitempty"` // e.g. "main" (only if deterministically verified)
-	ServiceUnit      string `json:"service_unit,omitempty"`  // e.g. "postgresql@16-main.service"
-	DataDirectory    string `json:"data_directory,omitempty"`
-	SocketDirectory  string `json:"socket_directory,omitempty"`
-	Port             int    `json:"port,omitempty"`
-	DatabaseUser     string `json:"database_user,omitempty"`
-	ClusterUser      string `json:"cluster_user,omitempty"`
-	InspectionError  string `json:"inspection_error,omitempty"`
+	Running             bool                         `json:"running"`
+	Inspectable         bool                         `json:"inspectable,omitempty"`
+	Version             string                       `json:"version,omitempty"`
+	MajorVersion        int                          `json:"major_version,omitempty"`
+	SystemIdentifier    string                       `json:"system_identifier,omitempty"`
+	ConfigFile          string                       `json:"config_file,omitempty"`
+	ClusterName         string                       `json:"cluster_name,omitempty"` // e.g. "main" (only if deterministically verified)
+	ServiceUnit         string                       `json:"service_unit,omitempty"`  // e.g. "postgresql@16-main.service"
+	DataDirectory       string                       `json:"data_directory,omitempty"`
+	SocketDirectory     string                       `json:"socket_directory,omitempty"`
+	Port                int                          `json:"port,omitempty"`
+	DatabaseUser        string                       `json:"database_user,omitempty"`
+	ClusterUser         string                       `json:"cluster_user,omitempty"`
+	IncludeDirAvailable bool                         `json:"include_dir_available,omitempty"`
+	SettingSources      map[string]SettingSourceFact `json:"setting_sources,omitempty"`
+	InspectionError     string                       `json:"inspection_error,omitempty"`
 }
 
 type WALFacts struct {

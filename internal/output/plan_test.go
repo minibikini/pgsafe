@@ -30,11 +30,11 @@ func TestRenderPlan_Human(t *testing.T) {
 				Summary:  "pgbackrest",
 			},
 			{
-				ID:       "enable_archive_mode",
-				Kind:     domain.OpPostgresSetParameter,
+				ID:       "write_postgres_conf",
+				Kind:     domain.OpPostgresConfigWrite,
 				Category: domain.CategoryPostgres,
-				Action:   domain.ActionModify,
-				Summary:  "archive_mode: off → on",
+				Action:   domain.ActionAdd,
+				Summary:  "/etc/postgresql/16/main/conf.d/99-pgsafe.conf",
 			},
 			{
 				ID:       "write_pgbackrest_conf",
@@ -83,7 +83,7 @@ func TestRenderPlan_Human(t *testing.T) {
 	if !strings.Contains(out, "+ pgbackrest") {
 		t.Errorf("expected package op in output, got: %s", out)
 	}
-	if !strings.Contains(out, "~ archive_mode: off → on") {
+	if !strings.Contains(out, "+ /etc/postgresql/16/main/conf.d/99-pgsafe.conf") {
 		t.Errorf("expected postgres op in output, got: %s", out)
 	}
 	if !strings.Contains(out, "! PostgreSQL restart required") {

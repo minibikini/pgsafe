@@ -62,7 +62,7 @@ func (d *DefaultDiscoverer) DiscoverPlanningState(ctx context.Context, managedCo
 		return domain.PlanningState{}, err
 	}
 
-	hostFacts, err := d.HostInspector.Inspect(ctx, managedConfPath, repoCfg)
+	hostFacts, err := d.HostInspector.Inspect(ctx, managedConfPath, repoCfg, facts.Postgres)
 	if err != nil {
 		return domain.PlanningState{}, err
 	}

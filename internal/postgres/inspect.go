@@ -400,6 +400,23 @@ func (i *Inspector) inspectViaConnection(ctx context.Context, conn Connection) (
 		walFacts.LastArchivedAt = lastArchived
 	}
 
+	// 10. setting_sources for wal_level, archive_mode, archive_command
+	pgFacts.SettingSources = make(map[string]domain.SettingSourceFact)
+	for _, param := range []string{"wal_level", "archive_mode", "archive_command"} {
+		var name, val, src, srcFile string
+		var srcLine int
+		q := fmt.Sprintf("SELECT name, setting, source, COALESCE(sourcefile, ''), COALESCE(sourceline, 0) FROM pg_settings WHERE name = '%s';", param)
+		if err := conn.QueryRow(ctx, q).Scan(&name, &val, &src, &srcFile, &srcLine); err == nil {
+			pgFacts.SettingSources[param] = domain.SettingSourceFact{
+				Name:       name,
+				Value:      val,
+				Source:     src,
+				SourceFile: srcFile,
+				SourceLine: srcLine,
+			}
+		}
+	}
+
 	return pgFacts, walFacts, nil
 }
 

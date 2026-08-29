@@ -10,15 +10,15 @@ const (
 type OperationKind string
 
 const (
-	OpPackageInstall       OperationKind = "package.install"
-	OpPostgresSetParameter OperationKind = "postgres.set_parameter"
-	OpFileWrite            OperationKind = "file.write"
-	OpSecretMaterialize    OperationKind = "secret.materialize"
-	OpSecretRemove         OperationKind = "secret.remove"
-	OpStanzaCreate         OperationKind = "pgbackrest.stanza_create"
-	OpSystemdUnitWrite     OperationKind = "systemd.unit_write"
-	OpServiceRestart       OperationKind = "service.restart"
-	OpServiceReload        OperationKind = "service.reload"
+	OpPackageInstall        OperationKind = "package.install"
+	OpPostgresConfigWrite   OperationKind = "postgres.config_write"
+	OpFileWrite             OperationKind = "file.write"
+	OpSecretMaterialize     OperationKind = "secret.materialize"
+	OpSecretRemove          OperationKind = "secret.remove"
+	OpStanzaCreate          OperationKind = "pgbackrest.stanza_create"
+	OpSystemdUnitWrite      OperationKind = "systemd.unit_write"
+	OpServiceRestart        OperationKind = "service.restart"
+	OpServiceReload         OperationKind = "service.reload"
 )
 
 type OperationCategory string
@@ -60,6 +60,19 @@ type PostgresSettingOperation struct {
 	After           string    `json:"after"`
 	ApplyMode       ApplyMode `json:"apply_mode"`
 	RequiresRestart bool      `json:"requires_restart"`
+}
+
+type PostgresConfigOperation struct {
+	Path            string                     `json:"path"`
+	Content         string                     `json:"content"`
+	Owner           string                     `json:"owner"`
+	Group           string                     `json:"group"`
+	Permissions     string                     `json:"permissions"`
+	ExpectedHash    string                     `json:"expected_hash,omitempty"`
+	MustNotExist    bool                       `json:"must_not_exist,omitempty"`
+	Settings        []PostgresSettingOperation `json:"settings"`
+	RequiresRestart bool                       `json:"requires_restart"`
+	RequiresReload  bool                       `json:"requires_reload"`
 }
 
 type SecretBinding struct {
@@ -124,7 +137,7 @@ type Operation struct {
 	RequiresRestart   bool                        `json:"requires_restart,omitempty"`
 	RequiresReload    bool                        `json:"requires_reload,omitempty"`
 	Package           *PackageOperation           `json:"package,omitempty"`
-	PostgresSetting   *PostgresSettingOperation   `json:"postgres_setting,omitempty"`
+	PostgresConfig    *PostgresConfigOperation    `json:"postgres_config,omitempty"`
 	File              *FileOperation              `json:"file,omitempty"`
 	SecretMaterialize *SecretMaterializeOperation `json:"secret_materialize,omitempty"`
 	SecretRemove      *SecretRemoveOperation      `json:"secret_remove,omitempty"`
@@ -184,6 +197,17 @@ type ConfigState struct {
 	InspectionError   string            `json:"inspection_error,omitempty"`
 }
 
+type PostgresConfigState struct {
+	Exists          bool   `json:"exists"`
+	Path            string `json:"path"` // e.g. "/etc/postgresql/16/main/conf.d/99-pgsafe.conf"
+	Hash            string `json:"hash,omitempty"`
+	Content         string `json:"content,omitempty"`
+	Owner           string `json:"owner,omitempty"`
+	Group           string `json:"group,omitempty"`
+	Permissions     string `json:"permissions,omitempty"`
+	InspectionError string `json:"inspection_error,omitempty"`
+}
+
 type SecretConfigState struct {
 	Exists          bool   `json:"exists"`
 	Path            string `json:"path"`
@@ -226,12 +250,13 @@ type SystemdState struct {
 }
 
 type HostFacts struct {
-	OSFamily          string            `json:"os_family"` // "debian", "ubuntu", "unsupported"
-	PkgManager        string            `json:"pkg_manager"`
-	SystemdState      SystemdState      `json:"systemd"`
-	ConfigState       ConfigState       `json:"config"`
-	SecretConfigState SecretConfigState `json:"secret_config"`
-	SecretSource      SecretSourceState `json:"secret_source"`
+	OSFamily            string              `json:"os_family"` // "debian", "ubuntu", "unsupported"
+	PkgManager          string              `json:"pkg_manager"`
+	SystemdState        SystemdState        `json:"systemd"`
+	ConfigState         ConfigState         `json:"config"`
+	PostgresConfigState PostgresConfigState `json:"postgres_config"`
+	SecretConfigState   SecretConfigState   `json:"secret_config"`
+	SecretSource        SecretSourceState   `json:"secret_source"`
 }
 
 type PlanningState struct {

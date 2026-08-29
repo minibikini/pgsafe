@@ -41,7 +41,7 @@ json_val() {
 # Phase 1: Fresh unconfigured PostgreSQL with peer auth
 # -------------------------------------------------------------
 echo "[Phase 1] Testing unconfigured state & peer-auth inspection as root..."
-sudo rm -f /etc/pgbackrest.conf /etc/postgresql/16/main/conf.d/archive.conf /etc/pgbackrest/conf.d/pgsafe.conf /etc/pgbackrest/conf.d/pgsafe-secrets.conf
+sudo rm -f /etc/pgbackrest.conf /etc/postgresql/16/main/conf.d/archive.conf /etc/postgresql/16/main/conf.d/99-pgsafe.conf /etc/pgbackrest/conf.d/pgsafe.conf /etc/pgbackrest/conf.d/pgsafe-secrets.conf
 sudo rm -rf /var/lib/pgbackrest
 sudo systemctl restart postgresql
 
@@ -260,6 +260,9 @@ sudo chmod 0640 /etc/pgbackrest/conf.d/pgsafe.conf
 sudo chown root:postgres /etc/pgbackrest/conf.d/pgsafe.conf
 sudo rm -f /etc/pgbackrest.conf
 
+# Clean up manual archive.conf from Phase 3 to test planned write_postgres_conf
+sudo rm -f /etc/postgresql/16/main/conf.d/archive.conf
+
 # 5.3a Plan with shared S3 auth but MISSING environment secret -> blocked (exit 2, secret_source_unavailable)
 set +e
 p5_noenv_json=$(sudo -u postgres "$PGSAFE_BIN" plan --repo-type=s3 --s3-bucket=acme-backups --s3-region=eu-west-1 --s3-auth=shared --s3-key-env=NON_EXISTENT_KEY_VAR --s3-secret-env=NON_EXISTENT_SEC_VAR --json 2>/dev/null)
@@ -313,6 +316,13 @@ if [[ "$p5_s3_service_unit" != "postgresql@16-main.service" ]]; then
     exit 1
 fi
 
+# Assert postgres.config_write operation
+p5_pgconf_path=$(json_val "$p5_s3_json" '.operations[] | select(.kind == "postgres.config_write") | .postgres_config.path')
+if [[ "$p5_pgconf_path" != "/etc/postgresql/16/main/conf.d/99-pgsafe.conf" ]]; then
+    echo "FAILED [Phase 5.3b]: expected postgres.config_write path /etc/postgresql/16/main/conf.d/99-pgsafe.conf, got '$p5_pgconf_path'"
+    exit 1
+fi
+
 # Assert secret materialize operation, fingerprints, and NO plaintext leakage
 p5_secret_path=$(json_val "$p5_s3_json" '.operations[] | select(.kind == "secret.materialize") | .secret_materialize.path')
 p5_secret_b0_src=$(json_val "$p5_s3_json" '.operations[] | select(.kind == "secret.materialize") | .secret_materialize.bindings[0].source_env')
@@ -351,12 +361,12 @@ if [[ "$pg_archive_mode_before" != "$pg_archive_mode_after" || "$pg_archive_cmd_
     echo "FAILED [Phase 5.4]: postgresql settings were mutated during plan!"
     exit 1
 fi
-if [[ -f /etc/systemd/system/pgsafe-backup-full.timer || -f /etc/systemd/system/pgsafe-backup-full.service || -f /etc/pgbackrest/conf.d/pgsafe-secrets.conf ]]; then
+if [[ -f /etc/systemd/system/pgsafe-backup-full.timer || -f /etc/systemd/system/pgsafe-backup-full.service || -f /etc/pgbackrest/conf.d/pgsafe-secrets.conf || -f /etc/postgresql/16/main/conf.d/99-pgsafe.conf ]]; then
     echo "FAILED [Phase 5.4]: pgsafe plan created files/units on disk! (mutation violation)"
     exit 1
 fi
 
-echo "✓ Phase 5 passed: deterministic cluster targeting verified, secret source boundary & fingerprints verified, zero plaintext leakage confirmed, and byte-for-byte ZERO mutation confirmed."
+echo "✓ Phase 5 passed: deterministic cluster targeting verified, secret source boundary & fingerprints verified, postgres.config_write verified, zero plaintext leakage confirmed, and byte-for-byte ZERO mutation confirmed."
 
 echo "================================================================="
 echo "ALL E2E SCENARIOS (UNCONFIGURED, MISMATCH, BACKUP, AMBIGUOUS, PLAN) PASSED!"

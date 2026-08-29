@@ -37,6 +37,12 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 			Message: fmt.Sprintf("cannot plan: %s", state.Host.ConfigState.InspectionError),
 		}
 	}
+	if state.Host.PostgresConfigState.InspectionError != "" {
+		return changes, &domain.OpError{
+			Code:    "config_inspection_failed",
+			Message: fmt.Sprintf("cannot plan: %s", state.Host.PostgresConfigState.InspectionError),
+		}
+	}
 	if state.Host.SecretConfigState.InspectionError != "" {
 		return changes, &domain.OpError{
 			Code:    "config_inspection_failed",
@@ -99,7 +105,27 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		cfg.Schedule.DiffOnCalendar = "Mon..Sat *-*-* 02:00:00"
 	}
 
-	// 4. Repository & S3 Auth Validation
+	// 4. PostgreSQL include_dir and postgresql.auto.conf Shadowing Invariants
+	if state.Host.PostgresConfigState.Path == "" {
+		return changes, &domain.OpError{
+			Code:    "postgres_include_dir_unavailable",
+			Message: fmt.Sprintf("cannot plan: PostgreSQL configuration at %q does not have an active include_dir = 'conf.d'", pg.ConfigFile),
+		}
+	}
+
+	// Check if any managed parameter is shadowed by postgresql.auto.conf (ALTER SYSTEM)
+	for _, param := range []string{"wal_level", "archive_mode", "archive_command"} {
+		if src, ok := pg.SettingSources[param]; ok {
+			if strings.Contains(src.SourceFile, "postgresql.auto.conf") {
+				return changes, &domain.OpError{
+					Code:    "postgres_setting_conflict",
+					Message: fmt.Sprintf("cannot manage %s safely: current effective value is controlled by %s (ALTER SYSTEM); pgsafe will not overwrite configuration it does not own. Resolve the conflicting setting first with: ALTER SYSTEM RESET %s;", param, src.SourceFile, param),
+				}
+			}
+		}
+	}
+
+	// 5. Repository & S3 Auth Validation
 	if cfg.Repository.Type == "" {
 		return changes, &domain.OpError{
 			Code:    "repository_not_configured",
@@ -157,7 +183,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		}
 	}
 
-	// 5. Unmanaged existing pgBackRest config conflict
+	// 6. Unmanaged existing pgBackRest config conflict
 	if state.Recovery.PgBackRest.Configured && !state.Host.ConfigState.ManagedFileExists {
 		return changes, &domain.OpError{
 			Code:    "existing_pgbackrest_config_unmanaged",
@@ -165,7 +191,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		}
 	}
 
-	// 6. Existing archive_command conflict
+	// 7. Existing archive_command conflict
 	wal := state.Recovery.WAL
 	expectedArchiveCmd := fmt.Sprintf("pgbackrest --stanza=%s archive-push %%p", cfg.Stanza)
 	if wal.ArchiveCommand != "" && wal.ArchiveCommand != expectedArchiveCmd {
@@ -189,7 +215,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 	var needsRestart bool
 	var needsReload bool
 
-	// 7. Package installation
+	// 8. Package installation
 	if !state.Recovery.PgBackRest.Installed {
 		ops = append(ops, domain.Operation{
 			ID:       "install_pgbackrest",
@@ -204,65 +230,82 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		})
 	}
 
-	// 8. PostgreSQL settings & ApplyMode
+	// 9. PostgreSQL Configuration Fragment (/etc/postgresql/<ver>/<cluster>/conf.d/99-pgsafe.conf) - root:postgres 0640
+	expectedPgConf := GeneratePostgresConf(cfg.Stanza)
+	pgConfNeedsWrite := !state.Host.PostgresConfigState.Exists ||
+		strings.TrimSpace(state.Host.PostgresConfigState.Content) != strings.TrimSpace(expectedPgConf) ||
+		state.Host.PostgresConfigState.Permissions != "0640" ||
+		state.Host.PostgresConfigState.Owner != "root" ||
+		state.Host.PostgresConfigState.Group != "postgres"
+
 	if wal.Level != "replica" && wal.Level != "logical" {
-		ops = append(ops, domain.Operation{
-			ID:              "set_wal_level",
-			Kind:            domain.OpPostgresSetParameter,
-			Category:        domain.CategoryPostgres,
-			Action:          domain.ActionModify,
-			Summary:         fmt.Sprintf("wal_level: %s → replica", formatVal(wal.Level)),
-			RequiresRestart: true,
-			PostgresSetting: &domain.PostgresSettingOperation{
+		needsRestart = true
+	}
+	if wal.ArchiveMode != "on" && wal.ArchiveMode != "always" {
+		needsRestart = true
+	}
+	if wal.ArchiveCommand != expectedArchiveCmd {
+		needsReload = true
+	}
+
+	if pgConfNeedsWrite {
+		action := domain.ActionAdd
+		mustNotExist := true
+		expectedHash := ""
+		if state.Host.PostgresConfigState.Exists {
+			action = domain.ActionModify
+			mustNotExist = false
+			expectedHash = state.Host.PostgresConfigState.Hash
+		}
+
+		settings := []domain.PostgresSettingOperation{
+			{
 				Name:            "wal_level",
 				Before:          wal.Level,
 				After:           "replica",
 				ApplyMode:       domain.ApplyRestart,
-				RequiresRestart: true,
+				RequiresRestart: wal.Level != "replica" && wal.Level != "logical",
 			},
-		})
-		needsRestart = true
-	}
-
-	if wal.ArchiveMode != "on" && wal.ArchiveMode != "always" {
-		ops = append(ops, domain.Operation{
-			ID:              "enable_archive_mode",
-			Kind:            domain.OpPostgresSetParameter,
-			Category:        domain.CategoryPostgres,
-			Action:          domain.ActionModify,
-			Summary:         fmt.Sprintf("archive_mode: %s → on", formatVal(wal.ArchiveMode)),
-			RequiresRestart: true,
-			PostgresSetting: &domain.PostgresSettingOperation{
+			{
 				Name:            "archive_mode",
 				Before:          wal.ArchiveMode,
 				After:           "on",
 				ApplyMode:       domain.ApplyRestart,
-				RequiresRestart: true,
+				RequiresRestart: wal.ArchiveMode != "on" && wal.ArchiveMode != "always",
 			},
-		})
-		needsRestart = true
-	}
-
-	if wal.ArchiveCommand != expectedArchiveCmd {
-		ops = append(ops, domain.Operation{
-			ID:             "set_archive_command",
-			Kind:           domain.OpPostgresSetParameter,
-			Category:       domain.CategoryPostgres,
-			Action:         domain.ActionModify,
-			Summary:        fmt.Sprintf("archive_command:\n      %q → %q", wal.ArchiveCommand, expectedArchiveCmd),
-			RequiresReload: true,
-			PostgresSetting: &domain.PostgresSettingOperation{
+			{
 				Name:            "archive_command",
 				Before:          wal.ArchiveCommand,
 				After:           expectedArchiveCmd,
 				ApplyMode:       domain.ApplyReload,
 				RequiresRestart: false,
 			},
+		}
+
+		ops = append(ops, domain.Operation{
+			ID:              "write_postgres_conf",
+			Kind:            domain.OpPostgresConfigWrite,
+			Category:        domain.CategoryPostgres,
+			Action:          action,
+			Summary:         state.Host.PostgresConfigState.Path,
+			RequiresRestart: needsRestart,
+			RequiresReload:  needsReload && !needsRestart,
+			PostgresConfig: &domain.PostgresConfigOperation{
+				Path:            state.Host.PostgresConfigState.Path,
+				Content:         expectedPgConf,
+				Owner:           "root",
+				Group:           "postgres",
+				Permissions:     "0640",
+				MustNotExist:    mustNotExist,
+				ExpectedHash:    expectedHash,
+				Settings:        settings,
+				RequiresRestart: needsRestart,
+				RequiresReload:  needsReload && !needsRestart,
+			},
 		})
-		needsReload = true
 	}
 
-	// 9. Managed Config File (/etc/pgbackrest/conf.d/pgsafe.conf) - root:postgres 0640, NEVER secrets
+	// 10. Managed Config File (/etc/pgbackrest/conf.d/pgsafe.conf) - root:postgres 0640, NEVER secrets
 	expectedContent := GeneratePgBackRestConf(cfg, pg)
 	configNeedsWrite := !state.Host.ConfigState.ManagedFileExists ||
 		strings.TrimSpace(state.Host.ConfigState.ManagedContent) != strings.TrimSpace(expectedContent) ||
@@ -298,7 +341,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		})
 	}
 
-	// 10. Managed Secret Lifecycle (/etc/pgbackrest/conf.d/pgsafe-secrets.conf) - root:postgres 0640
+	// 11. Managed Secret Lifecycle (/etc/pgbackrest/conf.d/pgsafe-secrets.conf) - root:postgres 0640
 	if cfg.Repository.Type == domain.RepoTypeS3 && cfg.Repository.S3Auth == domain.S3AuthShared {
 		// Strict invariant check: must have exactly 2 bindings targeting repo1-s3-key and repo1-s3-key-secret
 		var hasKey, hasSec bool
@@ -374,7 +417,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		})
 	}
 
-	// 11. Stanza creation
+	// 12. Stanza creation
 	pgbr := state.Recovery.PgBackRest
 	if !pgbr.Configured || pgbr.MatchStatus != domain.StanzaMatchMatched || pgbr.Stanza != cfg.Stanza {
 		ops = append(ops, domain.Operation{
@@ -390,7 +433,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		})
 	}
 
-	// 12. Scheduling (full.service, full.timer, diff.service, diff.timer)
+	// 13. Scheduling (full.service, full.timer, diff.service, diff.timer)
 	fullSvcContent := GenerateBackupServiceContent(cfg.Stanza, "full")
 	fullTmrContent := GenerateBackupTimerContent(cfg.Stanza, "full", cfg.Schedule.FullOnCalendar)
 	diffSvcContent := GenerateBackupServiceContent(cfg.Stanza, "diff")
@@ -476,7 +519,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		})
 	}
 
-	// 13. Service Restart vs Reload
+	// 14. Service Restart vs Reload
 	if needsRestart {
 		changes.RequiresRestart = true
 		ops = append(ops, domain.Operation{
@@ -524,6 +567,17 @@ func checkUnitInspection(sysd domain.SystemdState) error {
 		}
 	}
 	return nil
+}
+
+func GeneratePostgresConf(stanza string) string {
+	if stanza == "" {
+		stanza = "main"
+	}
+	return fmt.Sprintf(`# Managed by pgsafe. Do not edit.
+wal_level = 'replica'
+archive_mode = 'on'
+archive_command = 'pgbackrest --stanza=%s archive-push %%p'
+`, stanza)
 }
 
 func GeneratePgBackRestConf(cfg domain.DesiredConfig, pg domain.PostgresFacts) string {
@@ -615,11 +669,4 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 `, backupType, stanza, onCalendar)
-}
-
-func formatVal(v string) string {
-	if v == "" {
-		return "off"
-	}
-	return v
 }
