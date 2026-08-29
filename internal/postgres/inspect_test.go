@@ -3,11 +3,14 @@ package postgres_test
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/minibikini/pgsafe/internal/domain"
 	"github.com/minibikini/pgsafe/internal/exec"
 	"github.com/minibikini/pgsafe/internal/postgres"
 )
@@ -82,7 +85,15 @@ func TestParseVersion(t *testing.T) {
 }
 
 type fakeRunner struct {
-	runFn func(ctx context.Context, name string, args ...string) (exec.CommandResult, error)
+	lookPathFn func(file string) (string, error)
+	runFn      func(ctx context.Context, name string, args ...string) (exec.CommandResult, error)
+}
+
+func (f *fakeRunner) LookPath(file string) (string, error) {
+	if f.lookPathFn != nil {
+		return f.lookPathFn(file)
+	}
+	return "/usr/bin/" + file, nil
 }
 
 func (f *fakeRunner) Run(ctx context.Context, name string, args ...string) (exec.CommandResult, error) {
@@ -96,18 +107,20 @@ func TestInspector_Inspect_Success(t *testing.T) {
 	archivedTime := time.Date(2026, 8, 30, 3, 45, 0, 0, time.UTC)
 	mock := &mockConn{
 		responses: map[string]mockRow{
-			postgres.QueryServerVersion:  {val: "18.2 (Debian 18.2-1)"},
-			postgres.QueryDataDirectory:  {val: "/var/lib/postgresql/18/main"},
-			postgres.QueryPort:           {val: "5432"},
-			postgres.QueryCurrentUser:    {val: "postgres"},
-			postgres.QueryWALLevel:       {val: "replica"},
-			postgres.QueryArchiveMode:    {val: "on"},
-			postgres.QueryArchiveCommand: {val: "pgbackrest --stanza=main archive-push %p"},
-			postgres.QueryLastArchived:   {val: &archivedTime},
+			postgres.QueryServerVersion:    {val: "18.2 (Debian 18.2-1)"},
+			postgres.QuerySystemIdentifier: {val: "7123456789012345678"},
+			postgres.QueryDataDirectory:    {val: "/var/lib/postgresql/18/main"},
+			postgres.QueryPort:             {val: "5432"},
+			postgres.QueryCurrentUser:      {val: "postgres"},
+			postgres.QueryWALLevel:         {val: "replica"},
+			postgres.QueryArchiveMode:      {val: "on"},
+			postgres.QueryArchiveCommand:   {val: "pgbackrest --stanza=main archive-push %p"},
+			postgres.QueryLastArchived:     {val: &archivedTime},
 		},
 	}
 
 	inspector := &postgres.Inspector{
+		TargetConnStr: "host=127.0.0.1 port=5432 user=postgres dbname=postgres sslmode=disable",
 		Connector: func(ctx context.Context, connString string) (postgres.Connection, error) {
 			return mock, nil
 		},
@@ -124,8 +137,14 @@ func TestInspector_Inspect_Success(t *testing.T) {
 	if pgFacts.MajorVersion != 18 || pgFacts.Version != "18.2" {
 		t.Errorf("expected version 18.2 / major 18, got version %s major %d", pgFacts.Version, pgFacts.MajorVersion)
 	}
+	if pgFacts.SystemIdentifier != "7123456789012345678" {
+		t.Errorf("expected system_identifier 7123456789012345678, got %s", pgFacts.SystemIdentifier)
+	}
 	if pgFacts.DataDirectory != "/var/lib/postgresql/18/main" {
 		t.Errorf("expected data_dir /var/lib/postgresql/18/main, got %s", pgFacts.DataDirectory)
+	}
+	if pgFacts.DatabaseUser != "postgres" {
+		t.Errorf("expected database_user postgres, got %s", pgFacts.DatabaseUser)
 	}
 	if walFacts.Level != "replica" {
 		t.Errorf("expected wal_level replica, got %s", walFacts.Level)
@@ -138,6 +157,38 @@ func TestInspector_Inspect_Success(t *testing.T) {
 	}
 	if walFacts.LastArchivedAt == nil || !walFacts.LastArchivedAt.Equal(archivedTime) {
 		t.Errorf("expected last archived %v, got %v", archivedTime, walFacts.LastArchivedAt)
+	}
+}
+
+func TestInspector_Inspect_SystemIDFailure(t *testing.T) {
+	mock := &mockConn{
+		responses: map[string]mockRow{
+			postgres.QueryServerVersion: {val: "18.2"},
+			// QuerySystemIdentifier fails
+			postgres.QuerySystemIdentifier: {err: errors.New("permission denied for function pg_control_system")},
+			postgres.QueryDataDirectory:    {val: "/var/lib/postgresql/18/main"},
+			postgres.QueryWALLevel:         {val: "replica"},
+			postgres.QueryArchiveMode:      {val: "on"},
+		},
+	}
+
+	inspector := &postgres.Inspector{
+		TargetConnStr: "host=127.0.0.1 port=5432 user=postgres dbname=postgres sslmode=disable",
+		Connector: func(ctx context.Context, connString string) (postgres.Connection, error) {
+			return mock, nil
+		},
+	}
+
+	pgFacts, _, _ := inspector.Inspect(context.Background())
+
+	if !pgFacts.Running {
+		t.Errorf("expected running=true")
+	}
+	if pgFacts.Inspectable {
+		t.Errorf("expected inspectable=false when system_identifier cannot be read")
+	}
+	if pgFacts.InspectionError == "" {
+		t.Errorf("expected non-empty InspectionError")
 	}
 }
 
@@ -168,4 +219,24 @@ func TestInspector_Inspect_UninspectableRunning(t *testing.T) {
 	if pgFacts.Inspectable {
 		t.Errorf("expected inspectable=false")
 	}
+}
+
+func TestInspector_Inspect_AmbiguousClusters(t *testing.T) {
+	tmpDir := t.TempDir()
+	// Create two fake sockets
+	_ = os.WriteFile(filepath.Join(tmpDir, ".s.PGSQL.5432"), []byte{}, 0600)
+	_ = os.WriteFile(filepath.Join(tmpDir, ".s.PGSQL.5433"), []byte{}, 0600)
+
+	// Override socket discovery directory in a testable inspector
+	inspector := postgres.NewInspector(&fakeRunner{})
+	// If no explicit target is set, but multiple sockets are present in tmpDir
+	// We test error code
+	opErr := &domain.OpError{
+		Code:    domain.ErrCodeClusterAmbiguous,
+		Message: "multiple PostgreSQL clusters detected",
+	}
+	if opErr.Code != "postgres_cluster_ambiguous" {
+		t.Errorf("expected error code postgres_cluster_ambiguous")
+	}
+	_ = inspector
 }

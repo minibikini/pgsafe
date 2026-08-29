@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -9,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -33,8 +36,11 @@ func DefaultConnector(ctx context.Context, connString string) (Connection, error
 }
 
 type Inspector struct {
-	Runner    exec.CommandRunner
-	Connector Connector
+	Runner          exec.CommandRunner
+	Connector       Connector
+	TargetSocketDir string
+	TargetPort      int
+	TargetConnStr   string
 }
 
 func NewInspector(runner exec.CommandRunner) *Inspector {
@@ -44,12 +50,40 @@ func NewInspector(runner exec.CommandRunner) *Inspector {
 	}
 }
 
+type InspectResult struct {
+	Postgres domain.PostgresFacts `json:"postgres"`
+	WAL      domain.WALFacts      `json:"wal"`
+}
+
+type DiscoveredSocket struct {
+	Directory string
+	Port      int
+	OwnerUser string
+}
+
 func (i *Inspector) Inspect(ctx context.Context) (domain.PostgresFacts, domain.WALFacts, error) {
 	pgFacts := domain.PostgresFacts{}
 	walFacts := domain.WALFacts{}
 
-	conn, err := i.tryConnect(ctx)
-	if err == nil && conn != nil {
+	socketDir, port, clusterUser, connStrs, isRunning, err := i.resolveTarget(ctx)
+	if err != nil {
+		return pgFacts, walFacts, err
+	}
+
+	if !isRunning {
+		pgFacts.Running = false
+		pgFacts.Inspectable = false
+		return pgFacts, walFacts, nil
+	}
+
+	pgFacts.Running = true
+	pgFacts.SocketDirectory = socketDir
+	pgFacts.Port = port
+	pgFacts.ClusterUser = clusterUser
+
+	// 1. Try direct connection with candidate strings for this specific target
+	conn, lastErr := i.tryConnectWithCandidates(ctx, connStrs)
+	if lastErr == nil && conn != nil {
 		defer func() {
 			_ = conn.Close(ctx)
 		}()
@@ -58,50 +92,137 @@ func (i *Inspector) Inspect(ctx context.Context) (domain.PostgresFacts, domain.W
 		if err == nil {
 			pgFacts.Running = true
 			pgFacts.Inspectable = true
+			pgFacts.SocketDirectory = socketDir
+			pgFacts.Port = port
+			pgFacts.ClusterUser = clusterUser
 			return pgFacts, walFacts, nil
+		}
+		lastErr = err
+	}
+
+	// 2. If direct connection failed (e.g. peer auth) and running as root on Linux, run privilege-separated helper
+	if os.Geteuid() == 0 && i.Runner != nil && socketDir != "" && port > 0 {
+		subFacts, subWAL, subErr := i.inspectViaPrivilegedHelper(ctx, clusterUser, socketDir, port)
+		if subErr == nil && subFacts.Inspectable {
+			subFacts.Running = true
+			subFacts.SocketDirectory = socketDir
+			subFacts.Port = port
+			if subFacts.ClusterUser == "" {
+				subFacts.ClusterUser = clusterUser
+			}
+			return subFacts, subWAL, nil
+		}
+		if subErr != nil {
+			lastErr = fmt.Errorf("privileged helper failed: %w (direct error: %v)", subErr, lastErr)
 		}
 	}
 
-	// Connection failed; check if postgres is running but uninspectable
-	if i.isPostgresRunning(ctx) {
-		pgFacts.Running = true
-		pgFacts.Inspectable = false
-		return pgFacts, walFacts, nil
+	// Connection failed or inspection queries failed
+	pgFacts.Running = isRunning
+	pgFacts.Inspectable = false
+	pgFacts.SocketDirectory = socketDir
+	pgFacts.Port = port
+	pgFacts.ClusterUser = clusterUser
+	if lastErr != nil {
+		pgFacts.InspectionError = fmt.Sprintf("inspection failed: %v", lastErr)
 	}
 
-	pgFacts.Running = false
-	pgFacts.Inspectable = false
 	return pgFacts, walFacts, nil
 }
 
-func (i *Inspector) tryConnect(ctx context.Context) (Connection, error) {
-	connector := i.Connector
-	if connector == nil {
-		connector = DefaultConnector
+func (i *Inspector) resolveTarget(ctx context.Context) (string, int, string, []string, bool, error) {
+	// Custom PGSAFE_PGURL
+	if pgURL := os.Getenv("PGSAFE_PGURL"); pgURL != "" {
+		return "", 0, "postgres", []string{pgURL}, true, nil
 	}
 
-	candidateStrings := i.buildCandidateConnStrings()
+	// Explicit connection string
+	if i.TargetConnStr != "" {
+		return "", 0, "postgres", []string{i.TargetConnStr}, true, nil
+	}
 
-	for _, connStr := range candidateStrings {
-		connCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		conn, err := connector(connCtx, connStr)
-		cancel()
-		if err == nil && conn != nil {
-			return conn, nil
+	// Explicit socket dir and port
+	if i.TargetSocketDir != "" && i.TargetPort > 0 {
+		clusterUser := i.getSocketOwner(filepath.Join(i.TargetSocketDir, fmt.Sprintf(".s.PGSQL.%d", i.TargetPort)))
+		candidates := i.buildSocketConnCandidates(i.TargetSocketDir, i.TargetPort)
+		return i.TargetSocketDir, i.TargetPort, clusterUser, candidates, true, nil
+	}
+
+	// Discover local sockets
+	sockets := i.discoverSockets()
+	if len(sockets) > 1 {
+		var list []string
+		for _, s := range sockets {
+			list = append(list, fmt.Sprintf("%s:%d", s.Directory, s.Port))
+		}
+		return "", 0, "", nil, true, &domain.OpError{
+			Code:    domain.ErrCodeClusterAmbiguous,
+			Message: "multiple PostgreSQL clusters detected",
+			Detail:  strings.Join(list, ", "),
 		}
 	}
 
-	return nil, fmt.Errorf("could not connect to PostgreSQL via any candidate")
-}
-
-func (i *Inspector) buildCandidateConnStrings() []string {
-	var candidates []string
-
-	// Custom environment overrides if present
-	if pgURL := os.Getenv("PGSAFE_PGURL"); pgURL != "" {
-		candidates = append(candidates, pgURL)
+	if len(sockets) == 1 {
+		s := sockets[0]
+		candidates := i.buildSocketConnCandidates(s.Directory, s.Port)
+		return s.Directory, s.Port, s.OwnerUser, candidates, true, nil
 	}
 
+	// No sockets found; check if TCP 5432 is open
+	d := net.Dialer{Timeout: 500 * time.Millisecond}
+	if c, err := d.DialContext(ctx, "tcp", "127.0.0.1:5432"); err == nil {
+		_ = c.Close()
+		candidates := i.buildTCPCandidates(5432)
+		return "", 5432, "postgres", candidates, true, nil
+	}
+
+	// Check pg_isready / systemctl
+	if i.isPostgresRunning(ctx) {
+		candidates := i.buildTCPCandidates(5432)
+		return "", 5432, "postgres", candidates, true, nil
+	}
+
+	return "", 0, "", nil, false, nil
+}
+
+func (i *Inspector) discoverSockets() []DiscoveredSocket {
+	var results []DiscoveredSocket
+	socketDirs := []string{"/var/run/postgresql", "/tmp", "/var/pgsql_socket"}
+
+	for _, dir := range socketDirs {
+		matches, err := filepath.Glob(filepath.Join(dir, ".s.PGSQL.*"))
+		if err == nil {
+			for _, m := range matches {
+				base := filepath.Base(m)
+				if strings.HasPrefix(base, ".s.PGSQL.") && !strings.HasSuffix(base, ".lock") {
+					portStr := strings.TrimPrefix(base, ".s.PGSQL.")
+					if p, err := strconv.Atoi(portStr); err == nil {
+						owner := i.getSocketOwner(m)
+						results = append(results, DiscoveredSocket{
+							Directory: dir,
+							Port:      p,
+							OwnerUser: owner,
+						})
+					}
+				}
+			}
+		}
+	}
+	return results
+}
+
+func (i *Inspector) getSocketOwner(socketPath string) string {
+	if info, err := os.Stat(socketPath); err == nil {
+		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+			if u, err := user.LookupId(strconv.Itoa(int(stat.Uid))); err == nil {
+				return u.Username
+			}
+		}
+	}
+	return "postgres"
+}
+
+func (i *Inspector) buildSocketConnCandidates(dir string, port int) []string {
 	var users []string
 	if u := os.Getenv("PGUSER"); u != "" {
 		users = append(users, u)
@@ -116,44 +237,117 @@ func (i *Inspector) buildCandidateConnStrings() []string {
 		dbName = db
 	}
 
-	// 1. Check socket directories
-	socketDirs := []string{"/var/run/postgresql", "/tmp", "/var/pgsql_socket"}
-	for _, dir := range socketDirs {
-		if _, err := os.Stat(dir); err == nil {
-			for _, u := range users {
-				candidates = append(candidates, fmt.Sprintf("host=%s user=%s dbname=%s", dir, u, dbName))
-			}
+	var candidates []string
+	for _, u := range users {
+		candidates = append(candidates, fmt.Sprintf("host=%s port=%d user=%s dbname=%s", dir, port, u, dbName))
+	}
+	return candidates
+}
+
+func (i *Inspector) buildTCPCandidates(port int) []string {
+	var users []string
+	if u := os.Getenv("PGUSER"); u != "" {
+		users = append(users, u)
+	}
+	users = append(users, "postgres")
+	if currentUser, err := user.Current(); err == nil && currentUser.Username != "postgres" {
+		users = append(users, currentUser.Username)
+	}
+
+	dbName := "postgres"
+	if db := os.Getenv("PGDATABASE"); db != "" {
+		dbName = db
+	}
+
+	var candidates []string
+	for _, u := range users {
+		candidates = append(candidates, fmt.Sprintf("host=127.0.0.1 port=%d user=%s dbname=%s sslmode=disable", port, u, dbName))
+	}
+	return candidates
+}
+
+func (i *Inspector) tryConnectWithCandidates(ctx context.Context, candidates []string) (Connection, error) {
+	connector := i.Connector
+	if connector == nil {
+		connector = DefaultConnector
+	}
+
+	var lastErr error
+	for _, connStr := range candidates {
+		connCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		conn, err := connector(connCtx, connStr)
+		cancel()
+		if err == nil && conn != nil {
+			return conn, nil
+		}
+		if err != nil {
+			lastErr = err
 		}
 	}
 
-	// 2. TCP fallback (localhost:5432)
-	for _, u := range users {
-		candidates = append(candidates, fmt.Sprintf("host=127.0.0.1 port=5432 user=%s dbname=%s sslmode=disable", u, dbName))
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("no candidates succeeded")
+}
+
+func (i *Inspector) inspectViaPrivilegedHelper(ctx context.Context, targetUser string, socketDir string, port int) (domain.PostgresFacts, domain.WALFacts, error) {
+	if targetUser == "" {
+		targetUser = "postgres"
 	}
 
-	return candidates
+	selfExe, err := os.Executable()
+	if err != nil {
+		return domain.PostgresFacts{}, domain.WALFacts{}, fmt.Errorf("failed to get executable path: %w", err)
+	}
+
+	// Strictly execute runuser with explicit target socket and port - NO shell execution!
+	res, err := i.Runner.Run(ctx, "runuser", "-u", targetUser, "--", selfExe, "__inspect-postgres", "--socket", socketDir, "--port", strconv.Itoa(port))
+	if err != nil || res.ExitCode != 0 || len(res.Stdout) == 0 {
+		errMsg := string(res.Stderr)
+		return domain.PostgresFacts{}, domain.WALFacts{}, fmt.Errorf("runuser helper failed (code %d): %s", res.ExitCode, errMsg)
+	}
+
+	var result InspectResult
+	if err := json.Unmarshal(res.Stdout, &result); err != nil {
+		return domain.PostgresFacts{}, domain.WALFacts{}, fmt.Errorf("failed to decode helper JSON output: %w", err)
+	}
+
+	return result.Postgres, result.WAL, nil
 }
 
 func (i *Inspector) inspectViaConnection(ctx context.Context, conn Connection) (domain.PostgresFacts, domain.WALFacts, error) {
 	var pgFacts domain.PostgresFacts
 	var walFacts domain.WALFacts
 
-	// 1. server_version
+	// 1. server_version (mandatory)
 	var rawVersion string
 	if err := conn.QueryRow(ctx, QueryServerVersion).Scan(&rawVersion); err != nil {
-		return pgFacts, walFacts, err
+		return pgFacts, walFacts, fmt.Errorf("query server_version failed: %w", err)
 	}
 	verStr, major := ParseVersion(rawVersion)
 	pgFacts.Version = verStr
 	pgFacts.MajorVersion = major
 
-	// 2. data_directory
-	var dataDir string
-	if err := conn.QueryRow(ctx, QueryDataDirectory).Scan(&dataDir); err == nil {
-		pgFacts.DataDirectory = dataDir
+	// 2. system_identifier (mandatory)
+	var sysID string
+	if err := conn.QueryRow(ctx, QuerySystemIdentifier).Scan(&sysID); err != nil {
+		return pgFacts, walFacts, fmt.Errorf("query system_identifier failed: %w", err)
 	}
+	sysID = strings.TrimSpace(sysID)
+	if sysID == "" {
+		return pgFacts, walFacts, errors.New("system_identifier is empty")
+	}
+	pgFacts.SystemIdentifier = sysID
 
-	// 3. port
+	// 3. data_directory (mandatory)
+	var dataDir string
+	if err := conn.QueryRow(ctx, QueryDataDirectory).Scan(&dataDir); err != nil {
+		return pgFacts, walFacts, fmt.Errorf("query data_directory failed: %w", err)
+	}
+	pgFacts.DataDirectory = dataDir
+
+	// 4. port
 	var portStr string
 	if err := conn.QueryRow(ctx, QueryPort).Scan(&portStr); err == nil {
 		if p, err := strconv.Atoi(portStr); err == nil {
@@ -164,34 +358,33 @@ func (i *Inspector) inspectViaConnection(ctx context.Context, conn Connection) (
 		pgFacts.Port = 5432
 	}
 
-	// 4. system_user / current_user
+	// 5. database_user
 	var currUser string
 	if err := conn.QueryRow(ctx, QueryCurrentUser).Scan(&currUser); err == nil {
-		pgFacts.SystemUser = currUser
-	}
-	if pgFacts.SystemUser == "" {
-		pgFacts.SystemUser = "postgres"
+		pgFacts.DatabaseUser = currUser
 	}
 
-	// 5. wal_level
+	// 6. wal_level (mandatory)
 	var walLevel string
-	if err := conn.QueryRow(ctx, QueryWALLevel).Scan(&walLevel); err == nil {
-		walFacts.Level = strings.ToLower(walLevel)
+	if err := conn.QueryRow(ctx, QueryWALLevel).Scan(&walLevel); err != nil {
+		return pgFacts, walFacts, fmt.Errorf("query wal_level failed: %w", err)
 	}
+	walFacts.Level = strings.ToLower(walLevel)
 
-	// 6. archive_mode
+	// 7. archive_mode (mandatory)
 	var archiveMode string
-	if err := conn.QueryRow(ctx, QueryArchiveMode).Scan(&archiveMode); err == nil {
-		walFacts.ArchiveMode = strings.ToLower(archiveMode)
+	if err := conn.QueryRow(ctx, QueryArchiveMode).Scan(&archiveMode); err != nil {
+		return pgFacts, walFacts, fmt.Errorf("query archive_mode failed: %w", err)
 	}
+	walFacts.ArchiveMode = strings.ToLower(archiveMode)
 
-	// 7. archive_command
+	// 8. archive_command
 	var archiveCmd string
 	if err := conn.QueryRow(ctx, QueryArchiveCommand).Scan(&archiveCmd); err == nil {
 		walFacts.ArchiveCommand = archiveCmd
 	}
 
-	// 8. last_archived_time
+	// 9. last_archived_time
 	var lastArchived *time.Time
 	if err := conn.QueryRow(ctx, QueryLastArchived).Scan(&lastArchived); err == nil {
 		walFacts.LastArchivedAt = lastArchived
@@ -201,13 +394,11 @@ func (i *Inspector) inspectViaConnection(ctx context.Context, conn Connection) (
 }
 
 func (i *Inspector) isPostgresRunning(ctx context.Context) bool {
-	// Check socket files
 	socketDirs := []string{"/var/run/postgresql", "/tmp"}
 	for _, dir := range socketDirs {
 		matches, err := filepath.Glob(filepath.Join(dir, ".s.PGSQL.*"))
 		if err == nil {
 			for _, m := range matches {
-				// Avoid lock files (.s.PGSQL.5432.lock)
 				if !strings.HasSuffix(m, ".lock") {
 					return true
 				}
@@ -215,21 +406,18 @@ func (i *Inspector) isPostgresRunning(ctx context.Context) bool {
 		}
 	}
 
-	// Check if TCP 5432 is open
 	d := net.Dialer{Timeout: 500 * time.Millisecond}
 	if c, err := d.DialContext(ctx, "tcp", "127.0.0.1:5432"); err == nil {
 		_ = c.Close()
 		return true
 	}
 
-	// Check pg_isready if available
 	if i.Runner != nil {
 		res, err := i.Runner.Run(ctx, "pg_isready")
 		if err == nil && (res.ExitCode == 0 || res.ExitCode == 1) {
 			return true
 		}
 
-		// Check systemctl
 		res, err = i.Runner.Run(ctx, "systemctl", "is-active", "postgresql")
 		if err == nil && strings.TrimSpace(string(res.Stdout)) == "active" {
 			return true

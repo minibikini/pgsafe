@@ -22,7 +22,10 @@ var statusCmd = &cobra.Command{
 
 		facts, err := discoverer.Discover(cmd.Context())
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "error discovering facts: %v\n", err)
+			if jsonOutput {
+				_ = output.RenderErrorJSON(cmd.OutOrStdout(), err)
+			}
+			fmt.Fprintf(os.Stderr, "pgsafe error: %v\n", err)
 			return ExitCodeError{Code: 3}
 		}
 

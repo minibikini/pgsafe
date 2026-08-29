@@ -10,29 +10,47 @@ type Facts struct {
 }
 
 type PostgresFacts struct {
-	Running       bool   `json:"running"`
-	Inspectable   bool   `json:"inspectable,omitempty"`
-	Version       string `json:"version,omitempty"`
-	MajorVersion  int    `json:"major_version,omitempty"`
-	DataDirectory string `json:"data_directory,omitempty"`
-	Port          int    `json:"port,omitempty"`
-	SystemUser    string `json:"system_user,omitempty"`
+	Running          bool   `json:"running"`
+	Inspectable      bool   `json:"inspectable,omitempty"`
+	Version          string `json:"version,omitempty"`
+	MajorVersion     int    `json:"major_version,omitempty"`
+	SystemIdentifier string `json:"system_identifier,omitempty"`
+	DataDirectory    string `json:"data_directory,omitempty"`
+	SocketDirectory  string `json:"socket_directory,omitempty"`
+	Port             int    `json:"port,omitempty"`
+	DatabaseUser     string `json:"database_user,omitempty"`
+	ClusterUser      string `json:"cluster_user,omitempty"`
+	InspectionError  string `json:"inspection_error,omitempty"`
 }
 
 type WALFacts struct {
-	Level          string     `json:"level,omitempty"`
-	ArchiveMode    string     `json:"archive_mode,omitempty"`
-	ArchiveCommand string     `json:"archive_command,omitempty"`
-	LastArchivedAt *time.Time `json:"last_archived_at,omitempty"`
+	Level           string     `json:"level,omitempty"`
+	ArchiveMode     string     `json:"archive_mode,omitempty"`
+	ArchiveCommand  string     `json:"archive_command,omitempty"`
+	LastArchivedAt  *time.Time `json:"last_archived_at,omitempty"`
+	InspectionError string     `json:"inspection_error,omitempty"`
 }
 
+type StanzaMatchStatus string
+
+const (
+	StanzaMatchNone      StanzaMatchStatus = ""
+	StanzaMatchMatched   StanzaMatchStatus = "matched"
+	StanzaMatchMissing   StanzaMatchStatus = "missing"
+	StanzaMatchMismatch  StanzaMatchStatus = "mismatch"
+	StanzaMatchAmbiguous StanzaMatchStatus = "ambiguous"
+)
+
 type PgBackRestFacts struct {
-	Installed    bool          `json:"installed"`
-	Version      string        `json:"version,omitempty"`
-	Configured   bool          `json:"configured"`
-	Stanza       string        `json:"stanza,omitempty"`
-	RepositoryOK *bool         `json:"repository_ok,omitempty"`
-	Backups      []BackupFacts `json:"backups,omitempty"`
+	Installed        bool              `json:"installed"`
+	Version          string            `json:"version,omitempty"`
+	Configured       bool              `json:"configured"`
+	Stanza           string            `json:"stanza,omitempty"`
+	SystemIdentifier string            `json:"system_identifier,omitempty"`
+	MatchStatus      StanzaMatchStatus `json:"match_status,omitempty"`
+	RepositoryOK     *bool             `json:"repository_ok,omitempty"`
+	Backups          []BackupFacts     `json:"backups,omitempty"`
+	InspectionError  string            `json:"inspection_error,omitempty"`
 }
 
 type BackupFacts struct {
@@ -43,7 +61,8 @@ type BackupFacts struct {
 }
 
 type RecoveryFacts struct {
-	LastDrill *DrillFacts `json:"last_drill,omitempty"`
+	LastDrill       *DrillFacts `json:"last_drill,omitempty"`
+	InspectionError string      `json:"inspection_error,omitempty"`
 }
 
 type DrillFacts struct {

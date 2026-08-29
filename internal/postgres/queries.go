@@ -6,14 +6,15 @@ import (
 )
 
 const (
-	QueryServerVersion  = "SHOW server_version;"
-	QueryDataDirectory  = "SHOW data_directory;"
-	QueryPort           = "SHOW port;"
-	QueryWALLevel       = "SHOW wal_level;"
-	QueryArchiveMode    = "SHOW archive_mode;"
-	QueryArchiveCommand = "SHOW archive_command;"
-	QueryCurrentUser    = "SELECT current_user;"
-	QueryLastArchived   = "SELECT last_archived_time FROM pg_stat_archiver;"
+	QueryServerVersion    = "SHOW server_version;"
+	QueryDataDirectory    = "SHOW data_directory;"
+	QueryPort             = "SHOW port;"
+	QueryWALLevel         = "SHOW wal_level;"
+	QueryArchiveMode      = "SHOW archive_mode;"
+	QueryArchiveCommand   = "SHOW archive_command;"
+	QueryCurrentUser      = "SELECT current_user;"
+	QuerySystemIdentifier = "SELECT system_identifier::text FROM pg_control_system();"
+	QueryLastArchived     = "SELECT last_archived_time FROM pg_stat_archiver;"
 )
 
 // ParseVersion extracts clean version string and integer major version.

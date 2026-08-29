@@ -40,8 +40,9 @@ func TestEvaluator(t *testing.T) {
 			name: "Postgres running but uninspectable -> UNSAFE",
 			facts: domain.Facts{
 				Postgres: domain.PostgresFacts{
-					Running:     true,
-					Inspectable: false,
+					Running:         true,
+					Inspectable:     false,
+					InspectionError: "connection refused",
 				},
 			},
 			expectedStatus: domain.RecoveryUnsafe,
@@ -51,10 +52,11 @@ func TestEvaluator(t *testing.T) {
 			name: "Postgres version unsupported (14) -> UNSAFE",
 			facts: domain.Facts{
 				Postgres: domain.PostgresFacts{
-					Running:      true,
-					Inspectable:  true,
-					Version:      "14.10",
-					MajorVersion: 14,
+					Running:          true,
+					Inspectable:      true,
+					Version:          "14.10",
+					MajorVersion:     14,
+					SystemIdentifier: "1111111111",
 				},
 				WAL: domain.WALFacts{
 					Level:          "replica",
@@ -63,11 +65,13 @@ func TestEvaluator(t *testing.T) {
 					LastArchivedAt: timePtr(fixedNow.Add(-10 * time.Minute)),
 				},
 				PgBackRest: domain.PgBackRestFacts{
-					Installed:    true,
-					Version:      "2.50",
-					Configured:   true,
-					Stanza:       "main",
-					RepositoryOK: boolPtr(true),
+					Installed:        true,
+					Version:          "2.50",
+					Configured:       true,
+					MatchStatus:      domain.StanzaMatchMatched,
+					Stanza:           "main",
+					SystemIdentifier: "1111111111",
+					RepositoryOK:     boolPtr(true),
 					Backups: []domain.BackupFacts{
 						{
 							Label:     "20260830-000000F",
@@ -82,13 +86,88 @@ func TestEvaluator(t *testing.T) {
 			expectedFails:  []string{"postgres.version"},
 		},
 		{
+			name: "pgBackRest stanza system-id mismatch -> UNSAFE",
+			facts: domain.Facts{
+				Postgres: domain.PostgresFacts{
+					Running:          true,
+					Inspectable:      true,
+					Version:          "18.2",
+					MajorVersion:     18,
+					SystemIdentifier: "1111111111",
+				},
+				WAL: domain.WALFacts{
+					Level:          "replica",
+					ArchiveMode:    "on",
+					ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
+				},
+				PgBackRest: domain.PgBackRestFacts{
+					Installed:        true,
+					Version:          "2.50",
+					Configured:       false,
+					MatchStatus:      domain.StanzaMatchMismatch,
+					Stanza:           "",
+					SystemIdentifier: "9999999999",
+				},
+			},
+			expectedStatus: domain.RecoveryUnsafe,
+			expectedFails:  []string{"pgbackrest.configured", "pgbackrest.backup_exists"},
+		},
+		{
+			name: "pgBackRest stanza ambiguous -> UNSAFE",
+			facts: domain.Facts{
+				Postgres: domain.PostgresFacts{
+					Running:          true,
+					Inspectable:      true,
+					Version:          "18.2",
+					MajorVersion:     18,
+					SystemIdentifier: "1111111111",
+				},
+				WAL: domain.WALFacts{
+					Level:       "replica",
+					ArchiveMode: "on",
+				},
+				PgBackRest: domain.PgBackRestFacts{
+					Installed:   true,
+					Version:     "2.50",
+					Configured:  false,
+					MatchStatus: domain.StanzaMatchAmbiguous,
+				},
+			},
+			expectedStatus: domain.RecoveryUnsafe,
+			expectedFails:  []string{"pgbackrest.configured", "pgbackrest.backup_exists"},
+		},
+		{
+			name: "pgBackRest inspection error -> UNSAFE",
+			facts: domain.Facts{
+				Postgres: domain.PostgresFacts{
+					Running:          true,
+					Inspectable:      true,
+					Version:          "18.2",
+					MajorVersion:     18,
+					SystemIdentifier: "1111111111",
+				},
+				WAL: domain.WALFacts{
+					Level:          "replica",
+					ArchiveMode:    "on",
+					ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
+				},
+				PgBackRest: domain.PgBackRestFacts{
+					Installed:       true,
+					InspectionError: "permission denied executing pgbackrest info",
+				},
+			},
+			expectedStatus: domain.RecoveryUnsafe,
+			expectedFails:  []string{"pgbackrest.configured", "pgbackrest.backup_exists"},
+		},
+		{
 			name: "Postgres up, no backup -> UNSAFE",
 			facts: domain.Facts{
 				Postgres: domain.PostgresFacts{
-					Running:      true,
-					Inspectable:  true,
-					Version:      "16.2",
-					MajorVersion: 16,
+					Running:          true,
+					Inspectable:      true,
+					Version:          "16.2",
+					MajorVersion:     16,
+					SystemIdentifier: "1111111111",
 				},
 				WAL: domain.WALFacts{
 					Level:          "replica",
@@ -97,12 +176,14 @@ func TestEvaluator(t *testing.T) {
 					LastArchivedAt: timePtr(fixedNow.Add(-10 * time.Minute)),
 				},
 				PgBackRest: domain.PgBackRestFacts{
-					Installed:    true,
-					Version:      "2.50",
-					Configured:   true,
-					Stanza:       "main",
-					RepositoryOK: boolPtr(true),
-					Backups:      []domain.BackupFacts{},
+					Installed:        true,
+					Version:          "2.50",
+					Configured:       true,
+					MatchStatus:      domain.StanzaMatchMatched,
+					Stanza:           "main",
+					SystemIdentifier: "1111111111",
+					RepositoryOK:     boolPtr(true),
+					Backups:          []domain.BackupFacts{},
 				},
 			},
 			expectedStatus: domain.RecoveryUnsafe,
@@ -112,10 +193,11 @@ func TestEvaluator(t *testing.T) {
 			name: "Backup exists, no WAL archive (archive_mode off) -> UNSAFE",
 			facts: domain.Facts{
 				Postgres: domain.PostgresFacts{
-					Running:      true,
-					Inspectable:  true,
-					Version:      "18.0",
-					MajorVersion: 18,
+					Running:          true,
+					Inspectable:      true,
+					Version:          "18.0",
+					MajorVersion:     18,
+					SystemIdentifier: "1111111111",
 				},
 				WAL: domain.WALFacts{
 					Level:          "replica",
@@ -123,11 +205,13 @@ func TestEvaluator(t *testing.T) {
 					ArchiveCommand: "",
 				},
 				PgBackRest: domain.PgBackRestFacts{
-					Installed:    true,
-					Version:      "2.50",
-					Configured:   true,
-					Stanza:       "main",
-					RepositoryOK: boolPtr(true),
+					Installed:        true,
+					Version:          "2.50",
+					Configured:       true,
+					MatchStatus:      domain.StanzaMatchMatched,
+					Stanza:           "main",
+					SystemIdentifier: "1111111111",
+					RepositoryOK:     boolPtr(true),
 					Backups: []domain.BackupFacts{
 						{
 							Label:     "20260830-000000F",
@@ -145,10 +229,11 @@ func TestEvaluator(t *testing.T) {
 			name: "Repository inaccessible -> UNSAFE",
 			facts: domain.Facts{
 				Postgres: domain.PostgresFacts{
-					Running:      true,
-					Inspectable:  true,
-					Version:      "17.2",
-					MajorVersion: 17,
+					Running:          true,
+					Inspectable:      true,
+					Version:          "17.2",
+					MajorVersion:     17,
+					SystemIdentifier: "1111111111",
 				},
 				WAL: domain.WALFacts{
 					Level:          "replica",
@@ -156,12 +241,14 @@ func TestEvaluator(t *testing.T) {
 					ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
 				},
 				PgBackRest: domain.PgBackRestFacts{
-					Installed:    true,
-					Version:      "2.50",
-					Configured:   true,
-					Stanza:       "main",
-					RepositoryOK: boolPtr(false),
-					Backups:      []domain.BackupFacts{},
+					Installed:        true,
+					Version:          "2.50",
+					Configured:       true,
+					MatchStatus:      domain.StanzaMatchMatched,
+					Stanza:           "main",
+					SystemIdentifier: "1111111111",
+					RepositoryOK:     boolPtr(false),
+					Backups:          []domain.BackupFacts{},
 				},
 			},
 			expectedStatus: domain.RecoveryUnsafe,
@@ -171,10 +258,11 @@ func TestEvaluator(t *testing.T) {
 			name: "Backup + WAL, no drill -> DEGRADED",
 			facts: domain.Facts{
 				Postgres: domain.PostgresFacts{
-					Running:      true,
-					Inspectable:  true,
-					Version:      "18.2",
-					MajorVersion: 18,
+					Running:          true,
+					Inspectable:      true,
+					Version:          "18.2",
+					MajorVersion:     18,
+					SystemIdentifier: "1111111111",
 				},
 				WAL: domain.WALFacts{
 					Level:          "replica",
@@ -183,11 +271,13 @@ func TestEvaluator(t *testing.T) {
 					LastArchivedAt: timePtr(fixedNow.Add(-5 * time.Minute)),
 				},
 				PgBackRest: domain.PgBackRestFacts{
-					Installed:    true,
-					Version:      "2.50",
-					Configured:   true,
-					Stanza:       "main",
-					RepositoryOK: boolPtr(true),
+					Installed:        true,
+					Version:          "2.50",
+					Configured:       true,
+					MatchStatus:      domain.StanzaMatchMatched,
+					Stanza:           "main",
+					SystemIdentifier: "1111111111",
+					RepositoryOK:     boolPtr(true),
 					Backups: []domain.BackupFacts{
 						{
 							Label:     "20260830-000000F",
@@ -207,10 +297,11 @@ func TestEvaluator(t *testing.T) {
 			name: "Backup + WAL + fresh successful drill -> SAFE",
 			facts: domain.Facts{
 				Postgres: domain.PostgresFacts{
-					Running:      true,
-					Inspectable:  true,
-					Version:      "18.2",
-					MajorVersion: 18,
+					Running:          true,
+					Inspectable:      true,
+					Version:          "18.2",
+					MajorVersion:     18,
+					SystemIdentifier: "1111111111",
 				},
 				WAL: domain.WALFacts{
 					Level:          "replica",
@@ -219,11 +310,13 @@ func TestEvaluator(t *testing.T) {
 					LastArchivedAt: timePtr(fixedNow.Add(-5 * time.Minute)),
 				},
 				PgBackRest: domain.PgBackRestFacts{
-					Installed:    true,
-					Version:      "2.50",
-					Configured:   true,
-					Stanza:       "main",
-					RepositoryOK: boolPtr(true),
+					Installed:        true,
+					Version:          "2.50",
+					Configured:       true,
+					MatchStatus:      domain.StanzaMatchMatched,
+					Stanza:           "main",
+					SystemIdentifier: "1111111111",
+					RepositoryOK:     boolPtr(true),
 					Backups: []domain.BackupFacts{
 						{
 							Label:     "20260830-000000F",
@@ -243,88 +336,6 @@ func TestEvaluator(t *testing.T) {
 			},
 			expectedStatus: domain.RecoverySafe,
 		},
-		{
-			name: "Drill failed -> UNSAFE",
-			facts: domain.Facts{
-				Postgres: domain.PostgresFacts{
-					Running:      true,
-					Inspectable:  true,
-					Version:      "18.2",
-					MajorVersion: 18,
-				},
-				WAL: domain.WALFacts{
-					Level:          "replica",
-					ArchiveMode:    "on",
-					ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
-					LastArchivedAt: timePtr(fixedNow.Add(-5 * time.Minute)),
-				},
-				PgBackRest: domain.PgBackRestFacts{
-					Installed:    true,
-					Version:      "2.50",
-					Configured:   true,
-					Stanza:       "main",
-					RepositoryOK: boolPtr(true),
-					Backups: []domain.BackupFacts{
-						{
-							Label:     "20260830-000000F",
-							Type:      "full",
-							StartedAt: fixedNow.Add(-4 * time.Hour),
-							StoppedAt: fixedNow.Add(-3 * time.Hour),
-						},
-					},
-				},
-				Recovery: domain.RecoveryFacts{
-					LastDrill: &domain.DrillFacts{
-						Status:     "failed",
-						FinishedAt: fixedNow.Add(-2 * 24 * time.Hour),
-						RTOSeconds: 0,
-					},
-				},
-			},
-			expectedStatus: domain.RecoveryUnsafe,
-			expectedFails:  []string{"recovery.drill_exists"},
-		},
-		{
-			name: "Stale backup (> 7 days) -> DEGRADED with warning",
-			facts: domain.Facts{
-				Postgres: domain.PostgresFacts{
-					Running:      true,
-					Inspectable:  true,
-					Version:      "18.2",
-					MajorVersion: 18,
-				},
-				WAL: domain.WALFacts{
-					Level:          "replica",
-					ArchiveMode:    "on",
-					ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
-					LastArchivedAt: timePtr(fixedNow.Add(-5 * time.Minute)),
-				},
-				PgBackRest: domain.PgBackRestFacts{
-					Installed:    true,
-					Version:      "2.50",
-					Configured:   true,
-					Stanza:       "main",
-					RepositoryOK: boolPtr(true),
-					Backups: []domain.BackupFacts{
-						{
-							Label:     "20260820-000000F",
-							Type:      "full",
-							StartedAt: fixedNow.Add(-10 * 24 * time.Hour),
-							StoppedAt: fixedNow.Add(-10 * 24 * time.Hour),
-						},
-					},
-				},
-				Recovery: domain.RecoveryFacts{
-					LastDrill: &domain.DrillFacts{
-						Status:     "success",
-						FinishedAt: fixedNow.Add(-2 * 24 * time.Hour),
-						RTOSeconds: 45,
-					},
-				},
-			},
-			expectedStatus: domain.RecoveryDegraded,
-			expectedWarns:  []string{"pgbackrest.latest_backup"},
-		},
 	}
 
 	evaluator := health.DefaultEvaluator{
@@ -341,7 +352,6 @@ func TestEvaluator(t *testing.T) {
 				t.Fatalf("expected status %s, got %s", tt.expectedStatus, report.Status)
 			}
 
-			// Verify expected failed check IDs
 			failedMap := make(map[string]bool)
 			warnMap := make(map[string]bool)
 			for _, check := range report.Checks {

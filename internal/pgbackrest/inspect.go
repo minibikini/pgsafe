@@ -3,6 +3,7 @@ package pgbackrest
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -26,9 +27,9 @@ type StanzaStatus struct {
 }
 
 type DBInfo struct {
-	ID       int    `json:"id"`
-	SystemID int64  `json:"system-id"`
-	Version  string `json:"version"`
+	ID       int         `json:"id"`
+	SystemID json.Number `json:"system-id"`
+	Version  any         `json:"version"`
 }
 
 type BackupInfo struct {
@@ -52,88 +53,157 @@ func NewInspector(runner exec.CommandRunner) *Inspector {
 
 func (i *Inspector) Inspect(ctx context.Context, pg domain.PostgresFacts, wal domain.WALFacts) (domain.PgBackRestFacts, error) {
 	facts := domain.PgBackRestFacts{
-		Installed:  false,
-		Configured: false,
-		Backups:    []domain.BackupFacts{},
+		Installed:   false,
+		Configured:  false,
+		MatchStatus: domain.StanzaMatchNone,
+		Backups:     []domain.BackupFacts{},
 	}
 
 	if i.Runner == nil {
 		i.Runner = exec.Runner{}
 	}
 
-	// 1. Check if pgbackrest is installed
-	res, err := i.Runner.Run(ctx, "pgbackrest", "version")
-	if err != nil && res.ExitCode != 0 && len(res.Stdout) == 0 {
+	// 1. Check if pgbackrest is installed via LookPath
+	path, err := i.Runner.LookPath("pgbackrest")
+	if err != nil || path == "" {
+		facts.Installed = false
 		return facts, nil
 	}
 
 	facts.Installed = true
-	facts.Version = parsePgBackRestVersion(string(res.Stdout))
 
-	// Determine expected stanza name from postgres WAL archive command if available
+	// 2. Fetch version
+	verRes, err := i.Runner.Run(ctx, "pgbackrest", "version")
+	if err != nil {
+		facts.InspectionError = fmt.Sprintf("failed to execute pgbackrest: %v", err)
+		return facts, nil
+	}
+	facts.Version = parsePgBackRestVersion(string(verRes.Stdout))
+
 	targetStanza := extractStanzaFromCommand(wal.ArchiveCommand)
 
-	// 2. Fetch pgbackrest info in JSON format
+	// 3. Fetch pgbackrest info in JSON format
 	var infoRes exec.CommandResult
 	if targetStanza != "" {
 		infoRes, _ = i.Runner.Run(ctx, "pgbackrest", "--output=json", "--stanza="+targetStanza, "info")
 	}
 	if len(infoRes.Stdout) == 0 || infoRes.ExitCode != 0 {
-		// Fallback to querying all stanzas
 		infoRes, _ = i.Runner.Run(ctx, "pgbackrest", "--output=json", "info")
 	}
 
 	if len(infoRes.Stdout) == 0 {
-		// pgbackrest installed, but info failed / returned nothing
 		if infoRes.ExitCode != 0 {
-			errStr := string(infoRes.Stderr)
+			errStr := strings.TrimSpace(string(infoRes.Stderr))
+			if strings.Contains(strings.ToLower(errStr), "permission denied") {
+				facts.InspectionError = fmt.Sprintf("permission denied executing pgbackrest: %s", errStr)
+				return facts, nil
+			}
 			if strings.Contains(strings.ToLower(errStr), "repo") || strings.Contains(strings.ToLower(errStr), "storage") {
-				facts.Configured = true
-				if targetStanza != "" {
-					facts.Stanza = targetStanza
-				}
+				facts.Configured = false
+				facts.MatchStatus = domain.StanzaMatchNone
 				repoOK := false
 				facts.RepositoryOK = &repoOK
+				facts.InspectionError = fmt.Sprintf("pgbackrest repository error: %s", errStr)
+				return facts, nil
 			}
+			facts.InspectionError = fmt.Sprintf("pgbackrest info failed (exit code %d): %s", infoRes.ExitCode, errStr)
 		}
 		return facts, nil
 	}
 
 	var stanzas []StanzaInfo
 	if err := json.Unmarshal(infoRes.Stdout, &stanzas); err != nil {
+		facts.InspectionError = fmt.Sprintf("failed to parse pgbackrest JSON: %v", err)
 		return facts, nil
 	}
 
 	if len(stanzas) == 0 {
+		facts.MatchStatus = domain.StanzaMatchMissing
 		return facts, nil
 	}
 
-	// Find the best matching stanza
-	selectedStanza := stanzas[0]
+	// 4. Exact stanza matching rules:
+	// Invariant: Stanza is NEVER matched without verified system_identifier matching!
+	if pg.SystemIdentifier == "" {
+		facts.Configured = false
+		facts.MatchStatus = domain.StanzaMatchNone
+		return facts, nil
+	}
+
+	var matchedStanza *StanzaInfo
+
 	if targetStanza != "" {
-		found := false
-		for _, s := range stanzas {
+		// Rule A: targetStanza known + systemID known
+		var foundByName *StanzaInfo
+		for idx, s := range stanzas {
 			if s.Name == targetStanza {
-				selectedStanza = s
-				found = true
+				foundByName = &stanzas[idx]
 				break
 			}
 		}
-		if !found {
-			// Expected stanza not in pgbackrest info
-			facts.Configured = false
+
+		if foundByName == nil {
+			facts.MatchStatus = domain.StanzaMatchMissing
 			return facts, nil
 		}
+
+		// Check system-id of the found stanza
+		hasMatchingID := false
+		for _, db := range foundByName.DB {
+			if db.SystemID.String() == pg.SystemIdentifier {
+				hasMatchingID = true
+				break
+			}
+		}
+
+		if !hasMatchingID {
+			facts.MatchStatus = domain.StanzaMatchMismatch
+			return facts, nil
+		}
+
+		matchedStanza = foundByName
+		facts.MatchStatus = domain.StanzaMatchMatched
+		facts.SystemIdentifier = pg.SystemIdentifier
+
+	} else {
+		// Rule B: targetStanza unknown + systemID known
+		var matchingStanzas []*StanzaInfo
+		for idx, s := range stanzas {
+			for _, db := range s.DB {
+				if db.SystemID.String() == pg.SystemIdentifier {
+					matchingStanzas = append(matchingStanzas, &stanzas[idx])
+					break
+				}
+			}
+		}
+
+		if len(matchingStanzas) == 0 {
+			facts.MatchStatus = domain.StanzaMatchMismatch
+			return facts, nil
+		}
+		if len(matchingStanzas) > 1 {
+			facts.MatchStatus = domain.StanzaMatchAmbiguous
+			return facts, nil
+		}
+
+		matchedStanza = matchingStanzas[0]
+		facts.MatchStatus = domain.StanzaMatchMatched
+		facts.SystemIdentifier = pg.SystemIdentifier
+	}
+
+	if matchedStanza == nil {
+		facts.Configured = false
+		return facts, nil
 	}
 
 	facts.Configured = true
-	facts.Stanza = selectedStanza.Name
+	facts.Stanza = matchedStanza.Name
 
-	repoOK := (selectedStanza.Status.Code == 0)
+	repoOK := (matchedStanza.Status.Code == 0)
 	facts.RepositoryOK = &repoOK
 
 	var backups []domain.BackupFacts
-	for _, b := range selectedStanza.Backup {
+	for _, b := range matchedStanza.Backup {
 		backups = append(backups, domain.BackupFacts{
 			Label:     b.Label,
 			Type:      b.Type,

@@ -15,8 +15,16 @@ description = "Build static Linux arm64 binary"
 run = "CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags \"-s -w -X github.com/minibikini/pgsafe/cmd.version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)\" -o bin/pgsafe-linux-arm64 ."
 
 [tasks.test]
-description = "Run tests with race detector"
+description = "Run unit tests with race detector"
 run = "go test -v -race ./..."
+
+[tasks."test:integration"]
+description = "Run Docker integration matrix for PG 15-18 & pgBackRest matching"
+run = "go test -v -tags=integration ./test/integration/..."
+
+[tasks."test:e2e"]
+description = "Run Debian/Ubuntu native E2E test against pre-provisioned fixture"
+run = "mise run build:linux-arm64 && scp bin/pgsafe-linux-arm64 colima:/tmp/pgsafe && scp test/e2e/test_debian_ubuntu.sh colima:/tmp/test_debian_ubuntu.sh && ssh colima 'sudo cp /tmp/pgsafe /usr/local/bin/pgsafe && PGSAFE_E2E=1 bash /tmp/test_debian_ubuntu.sh /usr/local/bin/pgsafe'"
 
 [tasks.lint]
 description = "Run golangci-lint"

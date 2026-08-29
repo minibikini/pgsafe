@@ -30,11 +30,15 @@ func evaluatePostgresInspectable(facts domain.Facts) *domain.CheckResult {
 	if !facts.Postgres.Running {
 		return nil
 	}
-	if !facts.Postgres.Inspectable {
+	if !facts.Postgres.Inspectable || facts.Postgres.InspectionError != "" {
+		summary := "PostgreSQL cannot be inspected"
+		if facts.Postgres.InspectionError != "" {
+			summary = fmt.Sprintf("PostgreSQL cannot be inspected: %s", facts.Postgres.InspectionError)
+		}
 		return &domain.CheckResult{
 			ID:       "postgres.inspectable",
 			Status:   domain.CheckFail,
-			Summary:  "PostgreSQL cannot be inspected",
+			Summary:  summary,
 			Actual:   false,
 			Expected: true,
 		}
@@ -187,6 +191,33 @@ func evaluatePgBackRestConfigured(facts domain.Facts) *domain.CheckResult {
 	if !facts.PgBackRest.Installed {
 		return nil
 	}
+	if facts.PgBackRest.InspectionError != "" {
+		return &domain.CheckResult{
+			ID:       "pgbackrest.configured",
+			Status:   domain.CheckFail,
+			Summary:  fmt.Sprintf("pgBackRest inspection failed: %s", facts.PgBackRest.InspectionError),
+			Actual:   false,
+			Expected: true,
+		}
+	}
+	if facts.PgBackRest.MatchStatus == domain.StanzaMatchAmbiguous {
+		return &domain.CheckResult{
+			ID:       "pgbackrest.configured",
+			Status:   domain.CheckFail,
+			Summary:  "Multiple pgBackRest stanzas match cluster system_identifier (ambiguous)",
+			Actual:   "ambiguous",
+			Expected: "exactly 1 matching stanza",
+		}
+	}
+	if facts.PgBackRest.MatchStatus == domain.StanzaMatchMismatch {
+		return &domain.CheckResult{
+			ID:       "pgbackrest.configured",
+			Status:   domain.CheckFail,
+			Summary:  "pgBackRest stanza system_identifier does not match active PostgreSQL cluster (mismatch)",
+			Actual:   "mismatch",
+			Expected: "matching system_identifier",
+		}
+	}
 	if facts.PgBackRest.Configured {
 		summary := "pgBackRest configured"
 		if facts.PgBackRest.Stanza != "" {
@@ -203,7 +234,7 @@ func evaluatePgBackRestConfigured(facts domain.Facts) *domain.CheckResult {
 	return &domain.CheckResult{
 		ID:       "pgbackrest.configured",
 		Status:   domain.CheckFail,
-		Summary:  "pgBackRest is not configured",
+		Summary:  "pgBackRest is not configured for this cluster",
 		Actual:   false,
 		Expected: true,
 	}
