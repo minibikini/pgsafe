@@ -33,33 +33,38 @@ func (h *Inspector) Inspect(ctx context.Context, managedConfPath string) (domain
 		managedConfPath = domain.ManagedConfFilePath
 	}
 	facts.ConfigState.ManagedFilePath = managedConfPath
+	facts.SecretConfigState.Path = domain.ManagedSecretsFilePath
 
-	// 1. Inspect managed config file
-	if info, err := os.Stat(managedConfPath); err == nil && !info.IsDir() {
+	// 1. Inspect managed config file (/etc/pgbackrest/conf.d/pgsafe.conf)
+	if exists, content, hash, owner, group, perms, err := inspectFile(managedConfPath); exists {
 		facts.ConfigState.ManagedFileExists = true
-		facts.ConfigState.Permissions = fmt.Sprintf("%04o", info.Mode().Perm())
-
-		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-			if u, err := user.LookupId(strconv.Itoa(int(stat.Uid))); err == nil {
-				facts.ConfigState.Owner = u.Username
-			}
-			if g, err := user.LookupGroupId(strconv.Itoa(int(stat.Gid))); err == nil {
-				facts.ConfigState.Group = g.Name
-			}
+		facts.ConfigState.ManagedContent = content
+		facts.ConfigState.ManagedHash = hash
+		facts.ConfigState.Owner = owner
+		facts.ConfigState.Group = group
+		facts.ConfigState.Permissions = perms
+		facts.ConfigState.EffectiveConfig = parseSimpleINI(content)
+		if err != nil {
+			facts.ConfigState.InspectionError = err.Error()
 		}
-
-		if content, err := os.ReadFile(managedConfPath); err == nil {
-			facts.ConfigState.ManagedContent = string(content)
-			facts.ConfigState.ManagedHash = hashString(string(content))
-			facts.ConfigState.EffectiveConfig = parseSimpleINI(string(content))
-		} else {
-			facts.ConfigState.InspectionError = fmt.Sprintf("cannot read managed config: %v", err)
-		}
-	} else if err != nil && !os.IsNotExist(err) {
-		facts.ConfigState.InspectionError = fmt.Sprintf("cannot stat managed config: %v", err)
+	} else if err != nil {
+		facts.ConfigState.InspectionError = err.Error()
 	}
 
-	// 2. Inspect systemd services and timers
+	// 2. Inspect managed secrets file (/etc/pgbackrest/conf.d/pgsafe-secrets.conf)
+	if exists, _, _, owner, group, perms, err := inspectFile(domain.ManagedSecretsFilePath); exists {
+		facts.SecretConfigState.Exists = true
+		facts.SecretConfigState.Owner = owner
+		facts.SecretConfigState.Group = group
+		facts.SecretConfigState.Permissions = perms
+		if err != nil {
+			facts.SecretConfigState.InspectionError = err.Error()
+		}
+	} else if err != nil {
+		facts.SecretConfigState.InspectionError = err.Error()
+	}
+
+	// 3. Inspect systemd services and timers
 	runner := h.Runner
 	if runner == nil {
 		runner = exec.Runner{}
@@ -71,6 +76,44 @@ func (h *Inspector) Inspect(ctx context.Context, managedConfPath string) (domain
 	facts.SystemdState.DiffTimer = inspectUnit(ctx, runner, "pgsafe-backup-diff.timer")
 
 	return facts, nil
+}
+
+func inspectFile(path string) (bool, string, string, string, string, string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, "", "", "", "", "", nil
+		}
+		return false, "", "", "", "", "", fmt.Errorf("cannot stat %s: %w", path, err)
+	}
+
+	if info.IsDir() {
+		return false, "", "", "", "", "", fmt.Errorf("%s is a directory, expected file", path)
+	}
+
+	perms := fmt.Sprintf("%04o", info.Mode().Perm())
+	var owner, group string
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		if u, err := user.LookupId(strconv.Itoa(int(stat.Uid))); err == nil {
+			owner = u.Username
+		} else {
+			return true, "", "", "", "", perms, fmt.Errorf("cannot resolve uid %d: %w", stat.Uid, err)
+		}
+
+		if g, err := user.LookupGroupId(strconv.Itoa(int(stat.Gid))); err == nil {
+			group = g.Name
+		} else {
+			return true, "", "", owner, "", perms, fmt.Errorf("cannot resolve gid %d: %w", stat.Gid, err)
+		}
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return true, "", "", owner, group, perms, fmt.Errorf("cannot read file %s: %w", path, err)
+	}
+
+	hash := hashString(string(content))
+	return true, string(content), hash, owner, group, perms, nil
 }
 
 func inspectUnit(ctx context.Context, runner exec.CommandRunner, unitName string) domain.UnitState {
@@ -89,18 +132,39 @@ func inspectUnit(ctx context.Context, runner exec.CommandRunner, unitName string
 			break
 		} else if !os.IsNotExist(err) {
 			state.InspectionError = fmt.Sprintf("error reading unit %s: %v", p, err)
+			return state
 		}
 	}
 
 	if state.Exists && runner != nil {
+		// Check is-active
 		res, err := runner.Run(ctx, "systemctl", "is-active", unitName)
-		if err == nil && strings.TrimSpace(string(res.Stdout)) == "active" {
+		outActive := strings.TrimSpace(string(res.Stdout))
+		switch outActive {
+		case "active":
 			state.Active = true
+		case "inactive", "failed", "deactivating", "unknown":
+			state.Active = false
+		default:
+			if err != nil {
+				state.InspectionError = fmt.Sprintf("systemctl is-active %s failed: %v (output: %q)", unitName, err, outActive)
+				return state
+			}
 		}
 
+		// Check is-enabled
 		res, err = runner.Run(ctx, "systemctl", "is-enabled", unitName)
-		if err == nil && strings.TrimSpace(string(res.Stdout)) == "enabled" {
+		outEnabled := strings.TrimSpace(string(res.Stdout))
+		switch outEnabled {
+		case "enabled":
 			state.Enabled = true
+		case "disabled", "masked", "static", "indirect", "alias", "not-found":
+			state.Enabled = false
+		default:
+			if err != nil {
+				state.InspectionError = fmt.Sprintf("systemctl is-enabled %s failed: %v (output: %q)", unitName, err, outEnabled)
+				return state
+			}
 		}
 	}
 

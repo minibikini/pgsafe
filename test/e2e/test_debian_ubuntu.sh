@@ -41,7 +41,7 @@ json_val() {
 # Phase 1: Fresh unconfigured PostgreSQL with peer auth
 # -------------------------------------------------------------
 echo "[Phase 1] Testing unconfigured state & peer-auth inspection as root..."
-sudo rm -f /etc/pgbackrest.conf /etc/postgresql/16/main/conf.d/archive.conf /etc/pgbackrest/conf.d/pgsafe.conf
+sudo rm -f /etc/pgbackrest.conf /etc/postgresql/16/main/conf.d/archive.conf /etc/pgbackrest/conf.d/pgsafe.conf /etc/pgbackrest/conf.d/pgsafe-secrets.conf
 sudo rm -rf /var/lib/pgbackrest
 sudo systemctl restart postgresql
 
@@ -218,7 +218,7 @@ echo "✓ Phase 4 passed: ambiguous cluster triggered exit 3 and .error.code='po
 # -------------------------------------------------------------
 # Phase 5: pgsafe plan & Byte-for-Byte Zero Mutation Verification
 # -------------------------------------------------------------
-echo "[Phase 5] Testing pgsafe plan invariants and strict zero mutation..."
+echo "[Phase 5] Testing pgsafe plan invariants, secret bindings, and strict zero mutation..."
 
 # 5.1 Plan without repository config -> blocked (exit 2)
 set +e
@@ -278,7 +278,6 @@ fi
 p5_s3_sysid=$(json_val "$p5_s3_json" '.target_cluster.system_identifier')
 p5_s3_cluster_name=$(json_val "$p5_s3_json" '.target_cluster.cluster_name')
 p5_s3_service_unit=$(json_val "$p5_s3_json" '.target_cluster.service_unit')
-p5_s3_op_count=$(json_val "$p5_s3_json" '.operations | length')
 
 if [[ "$p5_s3_sysid" != "$p1_sysid" ]]; then
     echo "FAILED [Phase 5.3]: plan target_cluster.system_identifier ($p5_s3_sysid) != postgres ($p1_sysid)"
@@ -292,8 +291,24 @@ if [[ "$p5_s3_service_unit" != "postgresql@16-main.service" ]]; then
     echo "FAILED [Phase 5.3]: expected service_unit 'postgresql@16-main.service', got '$p5_s3_service_unit'"
     exit 1
 fi
-if [[ "$p5_s3_op_count" -lt 1 ]]; then
-    echo "FAILED [Phase 5.3]: expected operations to be planned, got $p5_s3_op_count"
+
+# Assert secret materialize operation and exact secret bindings
+p5_secret_path=$(json_val "$p5_s3_json" '.operations[] | select(.kind == "secret.materialize") | .secret_materialize.path')
+p5_secret_b0_src=$(json_val "$p5_s3_json" '.operations[] | select(.kind == "secret.materialize") | .secret_materialize.bindings[0].source_env')
+p5_secret_b0_tgt=$(json_val "$p5_s3_json" '.operations[] | select(.kind == "secret.materialize") | .secret_materialize.bindings[0].target_key')
+p5_secret_b1_src=$(json_val "$p5_s3_json" '.operations[] | select(.kind == "secret.materialize") | .secret_materialize.bindings[1].source_env')
+p5_secret_b1_tgt=$(json_val "$p5_s3_json" '.operations[] | select(.kind == "secret.materialize") | .secret_materialize.bindings[1].target_key')
+
+if [[ "$p5_secret_path" != "/etc/pgbackrest/conf.d/pgsafe-secrets.conf" ]]; then
+    echo "FAILED [Phase 5.3]: expected secret.materialize path /etc/pgbackrest/conf.d/pgsafe-secrets.conf, got '$p5_secret_path'"
+    exit 1
+fi
+if [[ "$p5_secret_b0_src" != "AWS_ACCESS_KEY_ID" || "$p5_secret_b0_tgt" != "repo1-s3-key" ]]; then
+    echo "FAILED [Phase 5.3]: secret binding 0 mismatch: $p5_secret_b0_src -> $p5_secret_b0_tgt"
+    exit 1
+fi
+if [[ "$p5_secret_b1_src" != "AWS_SECRET_ACCESS_KEY" || "$p5_secret_b1_tgt" != "repo1-s3-key-secret" ]]; then
+    echo "FAILED [Phase 5.3]: secret binding 1 mismatch: $p5_secret_b1_src -> $p5_secret_b1_tgt"
     exit 1
 fi
 
@@ -310,12 +325,12 @@ if [[ "$pg_archive_mode_before" != "$pg_archive_mode_after" || "$pg_archive_cmd_
     echo "FAILED [Phase 5.4]: postgresql settings were mutated during plan!"
     exit 1
 fi
-if [[ -f /etc/systemd/system/pgsafe-backup-full.timer || -f /etc/systemd/system/pgsafe-backup-full.service ]]; then
-    echo "FAILED [Phase 5.4]: pgsafe plan created systemd units! (mutation violation)"
+if [[ -f /etc/systemd/system/pgsafe-backup-full.timer || -f /etc/systemd/system/pgsafe-backup-full.service || -f /etc/pgbackrest/conf.d/pgsafe-secrets.conf ]]; then
+    echo "FAILED [Phase 5.4]: pgsafe plan created files/units on disk! (mutation violation)"
     exit 1
 fi
 
-echo "✓ Phase 5 passed: deterministic cluster targeting verified, secret bindings created, and byte-for-byte ZERO mutation confirmed."
+echo "✓ Phase 5 passed: deterministic cluster targeting verified, secret.materialize bindings verified, and byte-for-byte ZERO mutation confirmed."
 
 echo "================================================================="
 echo "ALL E2E SCENARIOS (UNCONFIGURED, MISMATCH, BACKUP, AMBIGUOUS, PLAN) PASSED!"

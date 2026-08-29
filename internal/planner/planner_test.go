@@ -48,6 +48,9 @@ func TestPlanner_UnconfiguredToDesired_S3_Shared(t *testing.T) {
 			ConfigState: domain.ConfigState{
 				ManagedFileExists: false,
 			},
+			SecretConfigState: domain.SecretConfigState{
+				Exists: false,
+			},
 			SystemdState: domain.SystemdState{
 				FullService: domain.UnitState{Exists: false},
 				FullTimer:   domain.UnitState{Exists: false},
@@ -91,6 +94,7 @@ func TestPlanner_UnconfiguredToDesired_S3_Shared(t *testing.T) {
 		"enable_archive_mode",
 		"set_archive_command",
 		"write_pgbackrest_conf",
+		"materialize_pgsafe_secrets",
 		"create_stanza",
 		"create_full_service",
 		"create_full_timer",
@@ -121,12 +125,15 @@ func TestPlanner_UnconfiguredToDesired_S3_Shared(t *testing.T) {
 		t.Errorf("expected ApplyReload on set_archive_command: %+v", archiveCmdOp.PostgresSetting)
 	}
 
-	confOp := opMap["write_pgbackrest_conf"]
-	if confOp.File == nil || len(confOp.File.SecretBindings) != 2 {
-		t.Fatalf("expected 2 SecretBindings on write_pgbackrest_conf, got: %+v", confOp.File)
+	secretOp := opMap["materialize_pgsafe_secrets"]
+	if secretOp.SecretMaterialize == nil || len(secretOp.SecretMaterialize.Bindings) != 2 {
+		t.Fatalf("expected 2 Bindings on materialize_pgsafe_secrets, got: %+v", secretOp.SecretMaterialize)
 	}
-	if confOp.File.SecretBindings[0].SourceEnv != "AWS_ACCESS_KEY_ID" || confOp.File.SecretBindings[0].TargetKey != "repo1-s3-key" {
-		t.Errorf("unexpected secret binding: %+v", confOp.File.SecretBindings[0])
+	if secretOp.SecretMaterialize.Bindings[0].SourceEnv != "AWS_ACCESS_KEY_ID" || secretOp.SecretMaterialize.Bindings[0].TargetKey != "repo1-s3-key" {
+		t.Errorf("unexpected secret binding: %+v", secretOp.SecretMaterialize.Bindings[0])
+	}
+	if secretOp.SecretMaterialize.Path != domain.ManagedSecretsFilePath {
+		t.Errorf("expected path %s, got %s", domain.ManagedSecretsFilePath, secretOp.SecretMaterialize.Path)
 	}
 
 	restartOp := opMap["restart_postgresql"]
@@ -190,6 +197,7 @@ func TestPlanner_ReloadOnlyArchiveCommand(t *testing.T) {
 				ManagedContent:    expectedConf,
 				Permissions:       "0640",
 				Owner:             "postgres",
+				Group:             "postgres",
 			},
 			SystemdState: domain.SystemdState{
 				FullService: domain.UnitState{Exists: true, Content: fullSvc},
@@ -227,8 +235,13 @@ func TestPlanner_Idempotent_AlreadyDesired(t *testing.T) {
 	cfg := domain.DesiredConfig{
 		Stanza: "main",
 		Repository: domain.RepositoryConfig{
-			Type:      domain.RepoTypePosix,
-			PosixPath: "/var/lib/pgbackrest",
+			Type:        domain.RepoTypeS3,
+			Bucket:      "pgsafe-backups-bucket",
+			Region:      "us-east-1",
+			Prefix:      "/db-backups",
+			S3Auth:      domain.S3AuthShared,
+			S3KeyEnv:    "AWS_ACCESS_KEY_ID",
+			S3SecretEnv: "AWS_SECRET_ACCESS_KEY",
 		},
 		RetentionFull: 2,
 		RetentionDiff: 7,
@@ -285,6 +298,14 @@ func TestPlanner_Idempotent_AlreadyDesired(t *testing.T) {
 				ManagedContent:    expectedConf,
 				Permissions:       "0640",
 				Owner:             "postgres",
+				Group:             "postgres",
+			},
+			SecretConfigState: domain.SecretConfigState{
+				Exists:      true,
+				Path:        domain.ManagedSecretsFilePath,
+				Owner:       "postgres",
+				Group:       "postgres",
+				Permissions: "0640",
 			},
 			SystemdState: domain.SystemdState{
 				FullService: domain.UnitState{Exists: true, Content: fullSvc},
@@ -308,6 +329,132 @@ func TestPlanner_Idempotent_AlreadyDesired(t *testing.T) {
 	}
 }
 
+func TestPlanner_GroupMismatch_TriggersFileWrite(t *testing.T) {
+	p := planner.NewPlanner()
+
+	cfg := domain.DesiredConfig{
+		Stanza: "main",
+		Repository: domain.RepositoryConfig{
+			Type:      domain.RepoTypePosix,
+			PosixPath: "/var/lib/pgbackrest",
+		},
+	}
+
+	pgFacts := domain.PostgresFacts{
+		Running:          true,
+		Inspectable:      true,
+		MajorVersion:     16,
+		ConfigFile:       "/etc/postgresql/16/main/postgresql.conf",
+		ClusterName:      "main",
+		ServiceUnit:      "postgresql@16-main.service",
+		SystemIdentifier: "1234567890",
+	}
+
+	expectedConf := planner.GeneratePgBackRestConf(cfg, pgFacts)
+	fullSvc := planner.GenerateBackupServiceContent("main", "full")
+	fullTmr := planner.GenerateBackupTimerContent("main", "full", "Sun *-*-* 02:00:00")
+	diffSvc := planner.GenerateBackupServiceContent("main", "diff")
+	diffTmr := planner.GenerateBackupTimerContent("main", "diff", "Mon..Sat *-*-* 02:00:00")
+
+	state := domain.PlanningState{
+		Recovery: domain.Facts{
+			Postgres: pgFacts,
+			WAL: domain.WALFacts{
+				Level:          "replica",
+				ArchiveMode:    "on",
+				ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
+			},
+			PgBackRest: domain.PgBackRestFacts{
+				Installed:        true,
+				Configured:       true,
+				Stanza:           "main",
+				SystemIdentifier: "1234567890",
+				MatchStatus:      domain.StanzaMatchMatched,
+			},
+		},
+		Host: domain.HostFacts{
+			OSFamily:   "debian",
+			PkgManager: "apt",
+			ConfigState: domain.ConfigState{
+				ManagedFileExists: true,
+				ManagedFilePath:   domain.ManagedConfFilePath,
+				ManagedContent:    expectedConf,
+				Permissions:       "0640",
+				Owner:             "postgres",
+				Group:             "root", // Bad group!
+			},
+			SystemdState: domain.SystemdState{
+				FullService: domain.UnitState{Exists: true, Content: fullSvc},
+				FullTimer:   domain.UnitState{Exists: true, Content: fullTmr, Enabled: true},
+				DiffService: domain.UnitState{Exists: true, Content: diffSvc},
+				DiffTimer:   domain.UnitState{Exists: true, Content: diffTmr, Enabled: true},
+			},
+		},
+	}
+
+	changes, err := p.Plan(state, cfg)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var foundFileWrite bool
+	for _, op := range changes.Operations {
+		if op.ID == "write_pgbackrest_conf" {
+			foundFileWrite = true
+			if op.File.Group != "postgres" {
+				t.Errorf("expected target group postgres on write_pgbackrest_conf: %+v", op.File)
+			}
+		}
+	}
+	if !foundFileWrite {
+		t.Errorf("expected write_pgbackrest_conf operation to fix group mismatch")
+	}
+}
+
+func TestPlanner_SystemdInspectionError_BlocksPlanning(t *testing.T) {
+	p := planner.NewPlanner()
+
+	state := domain.PlanningState{
+		Recovery: domain.Facts{
+			Postgres: domain.PostgresFacts{
+				Running:          true,
+				Inspectable:      true,
+				MajorVersion:     16,
+				ConfigFile:       "/etc/postgresql/16/main/postgresql.conf",
+				ClusterName:      "main",
+				ServiceUnit:      "postgresql@16-main.service",
+				SystemIdentifier: "1234567890",
+			},
+		},
+		Host: domain.HostFacts{
+			OSFamily: "debian",
+			SystemdState: domain.SystemdState{
+				FullTimer: domain.UnitState{
+					InspectionError: "systemctl is-active failed: DBus connection lost",
+				},
+			},
+		},
+	}
+
+	cfg := domain.DesiredConfig{
+		Stanza: "main",
+		Repository: domain.RepositoryConfig{
+			Type:      domain.RepoTypePosix,
+			PosixPath: "/var/lib/pgbackrest",
+		},
+	}
+
+	_, err := p.Plan(state, cfg)
+	if err == nil {
+		t.Fatalf("expected error when systemd unit has inspection error")
+	}
+
+	var opErr *domain.OpError
+	if !errors.As(err, &opErr) || opErr.Code != "systemd_inspection_failed" {
+		t.Errorf("expected error code systemd_inspection_failed, got: %v", err)
+	}
+}
+
 func TestPlanner_ClusterIdentityUnresolved(t *testing.T) {
 	p := planner.NewPlanner()
 
@@ -317,9 +464,9 @@ func TestPlanner_ClusterIdentityUnresolved(t *testing.T) {
 				Running:          true,
 				Inspectable:      true,
 				MajorVersion:     16,
-				ConfigFile:       "/custom/path/postgresql.conf", // Non-canonical path!
-				ClusterName:      "",                             // cannot resolve
-				ServiceUnit:      "",                             // cannot resolve
+				ConfigFile:       "/custom/path/postgresql.conf",
+				ClusterName:      "",
+				ServiceUnit:      "",
 				SystemIdentifier: "1234567890",
 			},
 		},
@@ -371,7 +518,7 @@ func TestPlanner_SharedS3MissingCredentialsEnv(t *testing.T) {
 			Type:     domain.RepoTypeS3,
 			Bucket:   "my-bucket",
 			S3Auth:   domain.S3AuthShared,
-			S3KeyEnv: "", // Missing!
+			S3KeyEnv: "",
 		},
 	}
 
@@ -410,7 +557,7 @@ func TestPlanner_InvalidS3AuthMode(t *testing.T) {
 		Repository: domain.RepositoryConfig{
 			Type:   domain.RepoTypeS3,
 			Bucket: "my-bucket",
-			S3Auth: "banana", // Unsupported!
+			S3Auth: "banana",
 		},
 	}
 
@@ -422,87 +569,6 @@ func TestPlanner_InvalidS3AuthMode(t *testing.T) {
 	var opErr *domain.OpError
 	if !errors.As(err, &opErr) || opErr.Code != "s3_auth_unsupported" {
 		t.Errorf("expected error code s3_auth_unsupported, got: %v", err)
-	}
-}
-
-func TestPlanner_PermissionsMismatch_TriggersFileWrite(t *testing.T) {
-	p := planner.NewPlanner()
-
-	cfg := domain.DesiredConfig{
-		Stanza: "main",
-		Repository: domain.RepositoryConfig{
-			Type:      domain.RepoTypePosix,
-			PosixPath: "/var/lib/pgbackrest",
-		},
-	}
-
-	pgFacts := domain.PostgresFacts{
-		Running:          true,
-		Inspectable:      true,
-		MajorVersion:     16,
-		ConfigFile:       "/etc/postgresql/16/main/postgresql.conf",
-		ClusterName:      "main",
-		ServiceUnit:      "postgresql@16-main.service",
-		SystemIdentifier: "1234567890",
-	}
-
-	expectedConf := planner.GeneratePgBackRestConf(cfg, pgFacts)
-	fullSvc := planner.GenerateBackupServiceContent("main", "full")
-	fullTmr := planner.GenerateBackupTimerContent("main", "full", "Sun *-*-* 02:00:00")
-	diffSvc := planner.GenerateBackupServiceContent("main", "diff")
-	diffTmr := planner.GenerateBackupTimerContent("main", "diff", "Mon..Sat *-*-* 02:00:00")
-
-	state := domain.PlanningState{
-		Recovery: domain.Facts{
-			Postgres: pgFacts,
-			WAL: domain.WALFacts{
-				Level:          "replica",
-				ArchiveMode:    "on",
-				ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
-			},
-			PgBackRest: domain.PgBackRestFacts{
-				Installed:        true,
-				Configured:       true,
-				Stanza:           "main",
-				SystemIdentifier: "1234567890",
-				MatchStatus:      domain.StanzaMatchMatched,
-			},
-		},
-		Host: domain.HostFacts{
-			OSFamily:   "debian",
-			PkgManager: "apt",
-			ConfigState: domain.ConfigState{
-				ManagedFileExists: true,
-				ManagedFilePath:   domain.ManagedConfFilePath,
-				ManagedContent:    expectedConf,
-				Permissions:       "0666", // Bad permissions!
-				Owner:             "root", // Bad owner!
-			},
-			SystemdState: domain.SystemdState{
-				FullService: domain.UnitState{Exists: true, Content: fullSvc},
-				FullTimer:   domain.UnitState{Exists: true, Content: fullTmr, Enabled: true},
-				DiffService: domain.UnitState{Exists: true, Content: diffSvc},
-				DiffTimer:   domain.UnitState{Exists: true, Content: diffTmr, Enabled: true},
-			},
-		},
-	}
-
-	changes, err := p.Plan(state, cfg)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	var foundFileWrite bool
-	for _, op := range changes.Operations {
-		if op.ID == "write_pgbackrest_conf" {
-			foundFileWrite = true
-			if op.File.Permissions != "0640" || op.File.Owner != "postgres" {
-				t.Errorf("expected target permissions 0640 and owner postgres on write_pgbackrest_conf: %+v", op.File)
-			}
-		}
-	}
-	if !foundFileWrite {
-		t.Errorf("expected write_pgbackrest_conf operation to fix permissions/owner mismatch")
 	}
 }
 

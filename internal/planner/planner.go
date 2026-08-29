@@ -37,6 +37,12 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 			Message: fmt.Sprintf("cannot plan: %s", state.Host.ConfigState.InspectionError),
 		}
 	}
+	if state.Host.SecretConfigState.InspectionError != "" {
+		return changes, &domain.OpError{
+			Code:    "config_inspection_failed",
+			Message: fmt.Sprintf("cannot plan: %s", state.Host.SecretConfigState.InspectionError),
+		}
+	}
 	if err := checkUnitInspection(state.Host.SystemdState); err != nil {
 		return changes, err
 	}
@@ -244,12 +250,13 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		needsReload = true
 	}
 
-	// 9. Managed Config File (/etc/pgbackrest/conf.d/pgsafe.conf)
+	// 9. Managed Config File (/etc/pgbackrest/conf.d/pgsafe.conf) - NEVER secrets
 	expectedContent := GeneratePgBackRestConf(cfg, pg)
 	configNeedsWrite := !state.Host.ConfigState.ManagedFileExists ||
 		strings.TrimSpace(state.Host.ConfigState.ManagedContent) != strings.TrimSpace(expectedContent) ||
 		state.Host.ConfigState.Permissions != "0640" ||
-		(state.Host.ConfigState.Owner != "" && state.Host.ConfigState.Owner != "postgres")
+		state.Host.ConfigState.Owner != "postgres" ||
+		state.Host.ConfigState.Group != "postgres"
 
 	if configNeedsWrite {
 		action := domain.ActionAdd
@@ -261,14 +268,6 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 			expectedHash = state.Host.ConfigState.ManagedHash
 		}
 
-		var secretBindings []domain.SecretBinding
-		if cfg.Repository.Type == domain.RepoTypeS3 && cfg.Repository.S3Auth == domain.S3AuthShared {
-			secretBindings = []domain.SecretBinding{
-				{SourceEnv: cfg.Repository.S3KeyEnv, TargetKey: "repo1-s3-key"},
-				{SourceEnv: cfg.Repository.S3SecretEnv, TargetKey: "repo1-s3-key-secret"},
-			}
-		}
-
 		ops = append(ops, domain.Operation{
 			ID:       "write_pgbackrest_conf",
 			Kind:     domain.OpFileWrite,
@@ -276,19 +275,47 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 			Action:   action,
 			Summary:  domain.ManagedConfFilePath,
 			File: &domain.FileOperation{
-				Path:           domain.ManagedConfFilePath,
-				Content:        expectedContent,
-				Owner:          "postgres",
-				Group:          "postgres",
-				Permissions:    "0640",
-				ExpectedHash:   expectedHash,
-				MustNotExist:   mustNotExist,
-				SecretBindings: secretBindings,
+				Path:         domain.ManagedConfFilePath,
+				Content:      expectedContent,
+				Owner:        "postgres",
+				Group:        "postgres",
+				Permissions:  "0640",
+				ExpectedHash: expectedHash,
+				MustNotExist: mustNotExist,
 			},
 		})
 	}
 
-	// 10. Stanza creation
+	// 10. Managed Secret Materialize Operation (/etc/pgbackrest/conf.d/pgsafe-secrets.conf)
+	if cfg.Repository.Type == domain.RepoTypeS3 && cfg.Repository.S3Auth == domain.S3AuthShared {
+		secretNeedsWrite := !state.Host.SecretConfigState.Exists ||
+			state.Host.SecretConfigState.Permissions != "0640" ||
+			state.Host.SecretConfigState.Owner != "postgres" ||
+			state.Host.SecretConfigState.Group != "postgres"
+
+		if secretNeedsWrite {
+			ops = append(ops, domain.Operation{
+				ID:       "materialize_pgsafe_secrets",
+				Kind:     domain.OpSecretMaterialize,
+				Category: domain.CategorySecrets,
+				Action:   domain.ActionAdd,
+				Summary:  domain.ManagedSecretsFilePath,
+				SecretMaterialize: &domain.SecretMaterializeOperation{
+					Path:         domain.ManagedSecretsFilePath,
+					Owner:        "postgres",
+					Group:        "postgres",
+					Permissions:  "0640",
+					MustNotExist: !state.Host.SecretConfigState.Exists,
+					Bindings: []domain.SecretBinding{
+						{SourceEnv: cfg.Repository.S3KeyEnv, TargetKey: "repo1-s3-key"},
+						{SourceEnv: cfg.Repository.S3SecretEnv, TargetKey: "repo1-s3-key-secret"},
+					},
+				},
+			})
+		}
+	}
+
+	// 11. Stanza creation
 	pgbr := state.Recovery.PgBackRest
 	if !pgbr.Configured || pgbr.MatchStatus != domain.StanzaMatchMatched || pgbr.Stanza != cfg.Stanza {
 		ops = append(ops, domain.Operation{
@@ -304,7 +331,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		})
 	}
 
-	// 11. Scheduling (full.service, full.timer, diff.service, diff.timer)
+	// 12. Scheduling (full.service, full.timer, diff.service, diff.timer)
 	fullSvcContent := GenerateBackupServiceContent(cfg.Stanza, "full")
 	fullTmrContent := GenerateBackupTimerContent(cfg.Stanza, "full", cfg.Schedule.FullOnCalendar)
 	diffSvcContent := GenerateBackupServiceContent(cfg.Stanza, "diff")
@@ -388,7 +415,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		})
 	}
 
-	// 12. Service Restart vs Reload
+	// 13. Service Restart vs Reload
 	if needsRestart {
 		changes.RequiresRestart = true
 		ops = append(ops, domain.Operation{

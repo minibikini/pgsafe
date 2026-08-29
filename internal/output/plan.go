@@ -34,6 +34,7 @@ func RenderPlan(w io.Writer, doc domain.PlanDocument) error {
 		domain.CategoryPackages,
 		domain.CategoryPostgres,
 		domain.CategoryFiles,
+		domain.CategorySecrets,
 		domain.CategoryRepository,
 		domain.CategoryScheduling,
 		domain.CategoryService,
@@ -87,6 +88,8 @@ func categoryTitle(cat domain.OperationCategory) string {
 		return "PostgreSQL"
 	case domain.CategoryFiles:
 		return "Files"
+	case domain.CategorySecrets:
+		return "Secrets"
 	case domain.CategoryRepository:
 		return "Repository"
 	case domain.CategoryScheduling:

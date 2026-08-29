@@ -2,18 +2,22 @@ package domain
 
 import "time"
 
-const ManagedConfFilePath = "/etc/pgbackrest/conf.d/pgsafe.conf"
+const (
+	ManagedConfFilePath    = "/etc/pgbackrest/conf.d/pgsafe.conf"
+	ManagedSecretsFilePath = "/etc/pgbackrest/conf.d/pgsafe-secrets.conf"
+)
 
 type OperationKind string
 
 const (
-	OpPackageInstall       OperationKind = "package.install"
+	OpPackageInstall     OperationKind = "package.install"
 	OpPostgresSetParameter OperationKind = "postgres.set_parameter"
-	OpFileWrite            OperationKind = "file.write"
-	OpStanzaCreate         OperationKind = "pgbackrest.stanza_create"
-	OpSystemdUnitWrite     OperationKind = "systemd.unit_write"
-	OpServiceRestart       OperationKind = "service.restart"
-	OpServiceReload        OperationKind = "service.reload"
+	OpFileWrite          OperationKind = "file.write"
+	OpSecretMaterialize  OperationKind = "secret.materialize"
+	OpStanzaCreate       OperationKind = "pgbackrest.stanza_create"
+	OpSystemdUnitWrite   OperationKind = "systemd.unit_write"
+	OpServiceRestart     OperationKind = "service.restart"
+	OpServiceReload      OperationKind = "service.reload"
 )
 
 type OperationCategory string
@@ -22,6 +26,7 @@ const (
 	CategoryPackages   OperationCategory = "packages"
 	CategoryPostgres   OperationCategory = "postgresql"
 	CategoryFiles      OperationCategory = "files"
+	CategorySecrets    OperationCategory = "secrets"
 	CategoryRepository OperationCategory = "repository"
 	CategoryScheduling OperationCategory = "scheduling"
 	CategoryService    OperationCategory = "service"
@@ -62,14 +67,22 @@ type SecretBinding struct {
 }
 
 type FileOperation struct {
-	Path           string          `json:"path"`
-	Content        string          `json:"content"`
-	Owner          string          `json:"owner,omitempty"`
-	Group          string          `json:"group,omitempty"`
-	Permissions    string          `json:"permissions,omitempty"` // e.g. "0640"
-	ExpectedHash   string          `json:"expected_hash,omitempty"`
-	MustNotExist   bool            `json:"must_not_exist,omitempty"`
-	SecretBindings []SecretBinding `json:"secret_bindings,omitempty"`
+	Path         string `json:"path"`
+	Content      string `json:"content"`
+	Owner        string `json:"owner,omitempty"`
+	Group        string `json:"group,omitempty"`
+	Permissions  string `json:"permissions,omitempty"` // e.g. "0640"
+	ExpectedHash string `json:"expected_hash,omitempty"`
+	MustNotExist bool   `json:"must_not_exist,omitempty"`
+}
+
+type SecretMaterializeOperation struct {
+	Path         string          `json:"path"`
+	Owner        string          `json:"owner,omitempty"`
+	Group        string          `json:"group,omitempty"`
+	Permissions  string          `json:"permissions,omitempty"` // e.g. "0640"
+	Bindings     []SecretBinding `json:"bindings"`
+	MustNotExist bool            `json:"must_not_exist,omitempty"`
 }
 
 type StanzaOperation struct {
@@ -94,19 +107,20 @@ type ServiceOperation struct {
 }
 
 type Operation struct {
-	ID              string                    `json:"id"`
-	Kind            OperationKind             `json:"kind"`
-	Category        OperationCategory         `json:"category"`
-	Action          OperationAction           `json:"action"`
-	Summary         string                    `json:"summary"`
-	RequiresRestart bool                      `json:"requires_restart,omitempty"`
-	RequiresReload  bool                      `json:"requires_reload,omitempty"`
-	Package         *PackageOperation         `json:"package,omitempty"`
-	PostgresSetting *PostgresSettingOperation `json:"postgres_setting,omitempty"`
-	File            *FileOperation            `json:"file,omitempty"`
-	Stanza          *StanzaOperation          `json:"stanza,omitempty"`
-	Systemd         *SystemdOperation         `json:"systemd,omitempty"`
-	Service         *ServiceOperation         `json:"service,omitempty"`
+	ID                string                      `json:"id"`
+	Kind              OperationKind               `json:"kind"`
+	Category          OperationCategory           `json:"category"`
+	Action            OperationAction             `json:"action"`
+	Summary           string                      `json:"summary"`
+	RequiresRestart   bool                        `json:"requires_restart,omitempty"`
+	RequiresReload    bool                        `json:"requires_reload,omitempty"`
+	Package           *PackageOperation           `json:"package,omitempty"`
+	PostgresSetting   *PostgresSettingOperation   `json:"postgres_setting,omitempty"`
+	File              *FileOperation              `json:"file,omitempty"`
+	SecretMaterialize *SecretMaterializeOperation `json:"secret_materialize,omitempty"`
+	Stanza            *StanzaOperation            `json:"stanza,omitempty"`
+	Systemd           *SystemdOperation           `json:"systemd,omitempty"`
+	Service           *ServiceOperation           `json:"service,omitempty"`
 }
 
 type RepositoryType string
@@ -160,6 +174,15 @@ type ConfigState struct {
 	InspectionError   string            `json:"inspection_error,omitempty"`
 }
 
+type SecretConfigState struct {
+	Exists          bool   `json:"exists"`
+	Path            string `json:"path"`
+	Owner           string `json:"owner,omitempty"`
+	Group           string `json:"group,omitempty"`
+	Permissions     string `json:"permissions,omitempty"`
+	InspectionError string `json:"inspection_error,omitempty"`
+}
+
 type UnitState struct {
 	Exists          bool   `json:"exists"`
 	Content         string `json:"content,omitempty"`
@@ -177,10 +200,11 @@ type SystemdState struct {
 }
 
 type HostFacts struct {
-	OSFamily     string       `json:"os_family"` // "debian", "ubuntu", "unsupported"
-	PkgManager   string       `json:"pkg_manager"`
-	SystemdState SystemdState `json:"systemd"`
-	ConfigState  ConfigState  `json:"config"`
+	OSFamily          string            `json:"os_family"` // "debian", "ubuntu", "unsupported"
+	PkgManager        string            `json:"pkg_manager"`
+	SystemdState      SystemdState      `json:"systemd"`
+	ConfigState       ConfigState       `json:"config"`
+	SecretConfigState SecretConfigState `json:"secret_config"`
 }
 
 type PlanningState struct {
