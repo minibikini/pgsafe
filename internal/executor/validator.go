@@ -1,0 +1,173 @@
+package executor
+
+import (
+	"fmt"
+	"path/filepath"
+
+	"github.com/minibikini/pgsafe/internal/domain"
+)
+
+var allowedUnits = map[string]bool{
+	"pgsafe-backup-full.service": true,
+	"pgsafe-backup-full.timer":   true,
+	"pgsafe-backup-diff.service": true,
+	"pgsafe-backup-diff.timer":   true,
+}
+
+var allowedPgSettings = map[string]bool{
+	"wal_level":       true,
+	"archive_mode":    true,
+	"archive_command": true,
+}
+
+func ValidatePlanDocument(doc domain.PlanDocument) error {
+	if doc.SchemaVersion != 1 {
+		return &ApplyError{
+			Code:    "unsupported_plan_schema",
+			Message: fmt.Sprintf("unsupported plan schema version %d (expected 1)", doc.SchemaVersion),
+		}
+	}
+
+	if doc.TargetCluster.SystemIdentifier == "" {
+		return &ApplyError{
+			Code:    "plan_target_invalid",
+			Message: "plan target_cluster system_identifier is required",
+		}
+	}
+	if doc.TargetCluster.MajorVersion < 15 || doc.TargetCluster.MajorVersion > 18 {
+		return &ApplyError{
+			Code:    "plan_target_invalid",
+			Message: fmt.Sprintf("plan target_cluster major version %d is not supported", doc.TargetCluster.MajorVersion),
+		}
+	}
+	if doc.TargetCluster.ClusterName == "" || doc.TargetCluster.ServiceUnit == "" {
+		return &ApplyError{
+			Code:    "plan_target_invalid",
+			Message: "plan target_cluster must have cluster_name and service_unit",
+		}
+	}
+
+	expectedPgConfPath := fmt.Sprintf("/etc/postgresql/%d/%s/conf.d/99-pgsafe.conf", doc.TargetCluster.MajorVersion, doc.TargetCluster.ClusterName)
+
+	for idx, op := range doc.Operations {
+		if op.ID == "" {
+			return &ApplyError{
+				Code:    "plan_operation_invalid",
+				Message: fmt.Sprintf("operation at index %d is missing ID", idx),
+			}
+		}
+
+		switch op.Kind {
+		case domain.OpPackageInstall:
+			if op.Package == nil {
+				return &ApplyError{Code: "plan_operation_invalid", Message: fmt.Sprintf("op %s: package details missing", op.ID)}
+			}
+			if op.Package.Name != "pgbackrest" {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: package %q is not permitted", op.ID, op.Package.Name)}
+			}
+			if op.Package.Manager != "apt" {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: package manager %q is not permitted", op.ID, op.Package.Manager)}
+			}
+
+		case domain.OpFileWrite:
+			if op.File == nil {
+				return &ApplyError{Code: "plan_operation_invalid", Message: fmt.Sprintf("op %s: file details missing", op.ID)}
+			}
+			cleanPath := filepath.Clean(op.File.Path)
+			if cleanPath != domain.ManagedConfFilePath {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: writing to path %q is not permitted", op.ID, op.File.Path)}
+			}
+			if op.File.Owner != "root" || op.File.Group != "postgres" || op.File.Permissions != "0640" {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: invalid file metadata %s:%s %s", op.ID, op.File.Owner, op.File.Group, op.File.Permissions)}
+			}
+
+		case domain.OpSecretMaterialize:
+			if op.SecretMaterialize == nil {
+				return &ApplyError{Code: "plan_operation_invalid", Message: fmt.Sprintf("op %s: secret materialize details missing", op.ID)}
+			}
+			cleanPath := filepath.Clean(op.SecretMaterialize.Path)
+			if cleanPath != domain.ManagedSecretsFilePath {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: secret materialize path %q is not permitted", op.ID, op.SecretMaterialize.Path)}
+			}
+			if op.SecretMaterialize.Owner != "root" || op.SecretMaterialize.Group != "postgres" || op.SecretMaterialize.Permissions != "0640" {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: invalid secret metadata %s:%s %s", op.ID, op.SecretMaterialize.Owner, op.SecretMaterialize.Group, op.SecretMaterialize.Permissions)}
+			}
+			if len(op.SecretMaterialize.Bindings) != 2 {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: expected exactly 2 secret bindings", op.ID)}
+			}
+			var hasKey, hasSec bool
+			for _, b := range op.SecretMaterialize.Bindings {
+				if b.TargetKey == "repo1-s3-key" {
+					hasKey = true
+				}
+				if b.TargetKey == "repo1-s3-key-secret" {
+					hasSec = true
+				}
+				if b.SourceFingerprint == "" {
+					return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: missing source fingerprint on binding %s", op.ID, b.TargetKey)}
+				}
+			}
+			if !hasKey || !hasSec {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: missing required secret bindings", op.ID)}
+			}
+
+		case domain.OpSecretRemove:
+			if op.SecretRemove == nil {
+				return &ApplyError{Code: "plan_operation_invalid", Message: fmt.Sprintf("op %s: secret remove details missing", op.ID)}
+			}
+			cleanPath := filepath.Clean(op.SecretRemove.Path)
+			if cleanPath != domain.ManagedSecretsFilePath {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: secret remove path %q is not permitted", op.ID, op.SecretRemove.Path)}
+			}
+
+		case domain.OpPostgresConfigWrite:
+			if op.PostgresConfig == nil {
+				return &ApplyError{Code: "plan_operation_invalid", Message: fmt.Sprintf("op %s: postgres config details missing", op.ID)}
+			}
+			cleanPath := filepath.Clean(op.PostgresConfig.Path)
+			if cleanPath != expectedPgConfPath {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: target config path %q does not match expected cluster path %q", op.ID, op.PostgresConfig.Path, expectedPgConfPath)}
+			}
+			if op.PostgresConfig.Owner != "root" || op.PostgresConfig.Group != "postgres" || op.PostgresConfig.Permissions != "0640" {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: invalid postgres config metadata %s:%s %s", op.ID, op.PostgresConfig.Owner, op.PostgresConfig.Group, op.PostgresConfig.Permissions)}
+			}
+			for _, s := range op.PostgresConfig.Settings {
+				if !allowedPgSettings[s.Name] {
+					return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: postgres setting %q is not permitted", op.ID, s.Name)}
+				}
+			}
+
+		case domain.OpStanzaCreate:
+			if op.Stanza == nil {
+				return &ApplyError{Code: "plan_operation_invalid", Message: fmt.Sprintf("op %s: stanza details missing", op.ID)}
+			}
+			if op.Stanza.TargetSystemIdentifier != doc.TargetCluster.SystemIdentifier {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: stanza system_identifier mismatch (%s != %s)", op.ID, op.Stanza.TargetSystemIdentifier, doc.TargetCluster.SystemIdentifier)}
+			}
+
+		case domain.OpSystemdUnitWrite:
+			if op.Systemd == nil {
+				return &ApplyError{Code: "plan_operation_invalid", Message: fmt.Sprintf("op %s: systemd details missing", op.ID)}
+			}
+			if !allowedUnits[op.Systemd.UnitName] {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: systemd unit %q is not permitted", op.ID, op.Systemd.UnitName)}
+			}
+
+		case domain.OpServiceRestart, domain.OpServiceReload:
+			if op.Service == nil {
+				return &ApplyError{Code: "plan_operation_invalid", Message: fmt.Sprintf("op %s: service details missing", op.ID)}
+			}
+			if op.Service.ServiceName != doc.TargetCluster.ServiceUnit {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: service name %q does not match cluster unit %q", op.ID, op.Service.ServiceName, doc.TargetCluster.ServiceUnit)}
+			}
+
+		default:
+			return &ApplyError{
+				Code:    "plan_operation_unsupported",
+				Message: fmt.Sprintf("op %s: unsupported operation kind %q", op.ID, op.Kind),
+			}
+		}
+	}
+
+	return nil
+}

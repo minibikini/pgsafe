@@ -368,6 +368,178 @@ fi
 
 echo "✓ Phase 5 passed: deterministic cluster targeting verified, secret source boundary & fingerprints verified, postgres.config_write verified, zero plaintext leakage confirmed, and byte-for-byte ZERO mutation confirmed."
 
+# -------------------------------------------------------------
+# Phase 6: pgsafe apply Execution, Stale Plan Protection & Convergence
+# -------------------------------------------------------------
+echo "[Phase 6] Testing pgsafe apply execution, stale plan guards, and configuration convergence..."
+
+# 6.1 Forged / Malicious Plan Document Rejection (Untrusted Input Protection)
+sudo bash -c "cat <<EOF > /tmp/evil_plan.json
+{
+  \"schema_version\": 1,
+  \"tool_version\": \"0.1.0\",
+  \"generated_at\": \"2026-08-30T05:00:00Z\",
+  \"target_cluster\": {
+    \"major_version\": 16,
+    \"cluster_name\": \"main\",
+    \"service_unit\": \"postgresql@16-main.service\",
+    \"system_identifier\": \"$p1_sysid\"
+  },
+  \"current_status\": \"unsafe\",
+  \"operations\": [
+    {
+      \"id\": \"evil_op\",
+      \"kind\": \"file.write\",
+      \"category\": \"files\",
+      \"action\": \"add\",
+      \"summary\": \"/etc/sudoers\",
+      \"file\": {
+        \"path\": \"/etc/sudoers\",
+        \"content\": \"ALL ALL=(ALL) NOPASSWD: ALL\",
+        \"owner\": \"root\",
+        \"group\": \"postgres\",
+        \"permissions\": \"0640\"
+      }
+    }
+  ]
+}
+EOF
+"
+
+set +e
+p6_evil_json=$(sudo "$PGSAFE_BIN" apply --plan /tmp/evil_plan.json --json 2>/dev/null)
+p6_evil_exit=$?
+set -e
+
+if [[ $p6_evil_exit -ne 2 ]]; then
+    echo "FAILED [Phase 6.1]: expected exit 2 when applying forged plan, got $p6_evil_exit"
+    exit 1
+fi
+p6_evil_code=$(json_val "$p6_evil_json" '.error.code')
+if [[ "$p6_evil_code" != "plan_security_violation" ]]; then
+    echo "FAILED [Phase 6.1]: expected error code 'plan_security_violation', got '$p6_evil_code'"
+    exit 1
+fi
+sudo rm -f /tmp/evil_plan.json
+echo "✓ Phase 6.1 passed: forged plan document rejected with 'plan_security_violation'."
+
+# 6.2 Stale Plan Rejection: Target Cluster System Identifier Mismatch
+sudo bash -c "cat <<EOF > /tmp/stale_target_plan.json
+{
+  \"schema_version\": 1,
+  \"tool_version\": \"0.1.0\",
+  \"generated_at\": \"2026-08-30T05:00:00Z\",
+  \"target_cluster\": {
+    \"major_version\": 16,
+    \"cluster_name\": \"main\",
+    \"service_unit\": \"postgresql@16-main.service\",
+    \"system_identifier\": \"9999999999999999999\"
+  },
+  \"current_status\": \"unsafe\",
+  \"operations\": []
+}
+EOF
+"
+
+set +e
+p6_stale_tgt_json=$(sudo "$PGSAFE_BIN" apply --plan /tmp/stale_target_plan.json --json 2>/dev/null)
+p6_stale_tgt_exit=$?
+set -e
+
+if [[ $p6_stale_tgt_exit -ne 2 ]]; then
+    echo "FAILED [Phase 6.2]: expected exit 2 on system_identifier mismatch, got $p6_stale_tgt_exit"
+    exit 1
+fi
+p6_stale_tgt_code=$(json_val "$p6_stale_tgt_json" '.error.code')
+if [[ "$p6_stale_tgt_code" != "target_cluster_mismatch" ]]; then
+    echo "FAILED [Phase 6.2]: expected error code 'target_cluster_mismatch', got '$p6_stale_tgt_code'"
+    exit 1
+fi
+sudo rm -f /tmp/stale_target_plan.json
+echo "✓ Phase 6.2 passed: stale plan with altered system_identifier rejected with 'target_cluster_mismatch'."
+
+# 6.3 Real Apply of Posix Backup Configuration
+# Clean previous state
+sudo rm -f /etc/postgresql/16/main/conf.d/99-pgsafe.conf /etc/postgresql/16/main/conf.d/archive.conf
+sudo rm -f /etc/systemd/system/pgsafe-backup-*
+sudo systemctl daemon-reload
+
+echo "[Phase 6.3] Generating and applying real posix plan..."
+sudo "$PGSAFE_BIN" plan --repo-type=posix --posix-path=/var/lib/pgbackrest --json > /tmp/posix_plan.json
+
+set +e
+p6_apply_json=$(sudo "$PGSAFE_BIN" apply --plan /tmp/posix_plan.json --json)
+p6_apply_exit=$?
+set -e
+
+if [[ $p6_apply_exit -ne 0 ]]; then
+    echo "FAILED [Phase 6.3]: apply failed with exit $p6_apply_exit: $p6_apply_json"
+    exit 1
+fi
+
+p6_apply_status=$(json_val "$p6_apply_json" '.status')
+p6_config_status=$(json_val "$p6_apply_json" '.configuration_status')
+p6_plan_id=$(json_val "$p6_apply_json" '.plan_id')
+
+if [[ "$p6_apply_status" != "converged" || "$p6_config_status" != "converged" ]]; then
+    echo "FAILED [Phase 6.3]: expected status 'converged' & configuration_status 'converged', got status=$p6_apply_status config=$p6_config_status"
+    exit 1
+fi
+if [[ -z "$p6_plan_id" || "$p6_plan_id" == "null" ]]; then
+    echo "FAILED [Phase 6.3]: plan_id is missing in apply report"
+    exit 1
+fi
+
+# Verify written files, permissions, and systemd units
+if [[ ! -f /etc/postgresql/16/main/conf.d/99-pgsafe.conf ]]; then
+    echo "FAILED [Phase 6.3]: /etc/postgresql/16/main/conf.d/99-pgsafe.conf was not created"
+    exit 1
+fi
+pgconf_perms=$(stat -c "%a %U:%G" /etc/postgresql/16/main/conf.d/99-pgsafe.conf)
+if [[ "$pgconf_perms" != "640 root:postgres" ]]; then
+    echo "FAILED [Phase 6.3]: expected 640 root:postgres on 99-pgsafe.conf, got $pgconf_perms"
+    exit 1
+fi
+
+full_timer_active=$(systemctl is-active pgsafe-backup-full.timer || true)
+diff_timer_active=$(systemctl is-active pgsafe-backup-diff.timer || true)
+if [[ "$full_timer_active" != "active" || "$diff_timer_active" != "active" ]]; then
+    echo "FAILED [Phase 6.3]: systemd timers not active: full=$full_timer_active diff=$diff_timer_active"
+    exit 1
+fi
+
+echo "✓ Phase 6.3 passed: apply succeeded, 99-pgsafe.conf (0640 root:postgres) verified, timers active & enabled."
+
+# 6.4 Idempotency / Resumability: Re-applying the same plan reports already_satisfied
+set +e
+p6_reapply_json=$(sudo "$PGSAFE_BIN" apply --plan /tmp/posix_plan.json --json)
+p6_reapply_exit=$?
+set -e
+
+if [[ $p6_reapply_exit -ne 0 ]]; then
+    echo "FAILED [Phase 6.4]: re-apply failed with exit $p6_reapply_exit"
+    exit 1
+fi
+
+p6_reapply_status=$(json_val "$p6_reapply_json" '.status')
+if [[ "$p6_reapply_status" != "converged" ]]; then
+    echo "FAILED [Phase 6.4]: expected re-apply status 'converged', got '$p6_reapply_status'"
+    exit 1
+fi
+echo "✓ Phase 6.4 passed: re-apply is 100% idempotent and converged."
+
+# 6.5 Configuration Convergence: re-planning produces ZERO operations
+p6_replan_json=$(sudo "$PGSAFE_BIN" plan --repo-type=posix --posix-path=/var/lib/pgbackrest --json)
+p6_replan_ops_count=$(json_val "$p6_replan_json" '.operations | length')
+
+if [[ "$p6_replan_ops_count" -ne 0 ]]; then
+    echo "FAILED [Phase 6.5]: expected 0 operations after apply, got $p6_replan_ops_count planned operations: $p6_replan_json"
+    exit 1
+fi
+echo "✓ Phase 6.5 passed: post-apply re-plan verified ZERO operations (exact configuration convergence)."
+
+sudo rm -f /tmp/posix_plan.json
+
 echo "================================================================="
-echo "ALL E2E SCENARIOS (UNCONFIGURED, MISMATCH, BACKUP, AMBIGUOUS, PLAN) PASSED!"
+echo "ALL E2E SCENARIOS (UNCONFIGURED, MISMATCH, BACKUP, AMBIGUOUS, PLAN, APPLY) PASSED!"
 echo "================================================================="
