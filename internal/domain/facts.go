@@ -15,6 +15,9 @@ type PostgresFacts struct {
 	Version          string `json:"version,omitempty"`
 	MajorVersion     int    `json:"major_version,omitempty"`
 	SystemIdentifier string `json:"system_identifier,omitempty"`
+	ConfigFile       string `json:"config_file,omitempty"`
+	ClusterName      string `json:"cluster_name,omitempty"` // e.g. "main" (only if deterministically verified)
+	ServiceUnit      string `json:"service_unit,omitempty"`  // e.g. "postgresql@16-main.service"
 	DataDirectory    string `json:"data_directory,omitempty"`
 	SocketDirectory  string `json:"socket_directory,omitempty"`
 	Port             int    `json:"port,omitempty"`

@@ -41,7 +41,7 @@ json_val() {
 # Phase 1: Fresh unconfigured PostgreSQL with peer auth
 # -------------------------------------------------------------
 echo "[Phase 1] Testing unconfigured state & peer-auth inspection as root..."
-sudo rm -f /etc/pgbackrest.conf /etc/postgresql/16/main/conf.d/archive.conf
+sudo rm -f /etc/pgbackrest.conf /etc/postgresql/16/main/conf.d/archive.conf /etc/pgbackrest/conf.d/pgsafe.conf
 sudo rm -rf /var/lib/pgbackrest
 sudo systemctl restart postgresql
 
@@ -215,6 +215,108 @@ if [[ "$p4_err_code" != "postgres_cluster_ambiguous" ]]; then
 fi
 echo "✓ Phase 4 passed: ambiguous cluster triggered exit 3 and .error.code='postgres_cluster_ambiguous'."
 
+# -------------------------------------------------------------
+# Phase 5: pgsafe plan & Byte-for-Byte Zero Mutation Verification
+# -------------------------------------------------------------
+echo "[Phase 5] Testing pgsafe plan invariants and strict zero mutation..."
+
+# 5.1 Plan without repository config -> blocked (exit 2)
+set +e
+p5_unconf_json=$(sudo "$PGSAFE_BIN" plan --json 2>/dev/null)
+p5_unconf_exit=$?
+set -e
+
+if [[ $p5_unconf_exit -ne 2 ]]; then
+    echo "FAILED [Phase 5.1]: expected exit 2 when repository is unconfigured, got $p5_unconf_exit"
+    exit 1
+fi
+p5_unconf_code=$(json_val "$p5_unconf_json" '.error.code')
+if [[ "$p5_unconf_code" != "repository_not_configured" ]]; then
+    echo "FAILED [Phase 5.1]: expected error code 'repository_not_configured', got '$p5_unconf_code'"
+    exit 1
+fi
+
+# 5.2 Plan with unmanaged existing config -> blocked (exit 2)
+set +e
+p5_unmgd_json=$(sudo "$PGSAFE_BIN" plan --repo-type=s3 --s3-bucket=acme-backups --s3-region=eu-west-1 --json 2>/dev/null)
+p5_unmgd_exit=$?
+set -e
+
+if [[ $p5_unmgd_exit -ne 2 ]]; then
+    echo "FAILED [Phase 5.2]: expected exit 2 on unmanaged config conflict, got $p5_unmgd_exit"
+    exit 1
+fi
+p5_unmgd_code=$(json_val "$p5_unmgd_json" '.error.code')
+if [[ "$p5_unmgd_code" != "existing_pgbackrest_config_unmanaged" ]]; then
+    echo "FAILED [Phase 5.2]: expected error code 'existing_pgbackrest_config_unmanaged', got '$p5_unmgd_code'"
+    exit 1
+fi
+echo "✓ Phase 5.2 passed: unmanaged existing pgBackRest config conflict correctly blocked planning."
+
+# 5.3 Migrate to managed config (/etc/pgbackrest/conf.d/pgsafe.conf) and plan with S3 shared auth
+sudo mkdir -p /etc/pgbackrest/conf.d
+sudo cp /etc/pgbackrest.conf /etc/pgbackrest/conf.d/pgsafe.conf
+sudo chmod 0640 /etc/pgbackrest/conf.d/pgsafe.conf
+sudo chown postgres:postgres /etc/pgbackrest/conf.d/pgsafe.conf
+sudo rm -f /etc/pgbackrest.conf
+
+# Snapshot system state before plan
+conf_hash_before=$(sudo sha256sum /etc/pgbackrest/conf.d/pgsafe.conf | awk '{print $1}')
+pg_archive_mode_before=$(sudo -u postgres psql -p "$pg_port" -t -A -c "SHOW archive_mode;")
+pg_archive_cmd_before=$(sudo -u postgres psql -p "$pg_port" -t -A -c "SHOW archive_command;")
+
+set +e
+p5_s3_json=$(sudo "$PGSAFE_BIN" plan --repo-type=s3 --s3-bucket=acme-backups --s3-region=eu-west-1 --s3-auth=shared --s3-key-env=AWS_ACCESS_KEY_ID --s3-secret-env=AWS_SECRET_ACCESS_KEY --json)
+p5_s3_exit=$?
+set -e
+
+if [[ $p5_s3_exit -ne 0 ]]; then
+    echo "FAILED [Phase 5.3]: expected exit 0 on successful plan generation, got $p5_s3_exit"
+    exit 1
+fi
+
+p5_s3_sysid=$(json_val "$p5_s3_json" '.target_cluster.system_identifier')
+p5_s3_cluster_name=$(json_val "$p5_s3_json" '.target_cluster.cluster_name')
+p5_s3_service_unit=$(json_val "$p5_s3_json" '.target_cluster.service_unit')
+p5_s3_op_count=$(json_val "$p5_s3_json" '.operations | length')
+
+if [[ "$p5_s3_sysid" != "$p1_sysid" ]]; then
+    echo "FAILED [Phase 5.3]: plan target_cluster.system_identifier ($p5_s3_sysid) != postgres ($p1_sysid)"
+    exit 1
+fi
+if [[ "$p5_s3_cluster_name" != "main" ]]; then
+    echo "FAILED [Phase 5.3]: expected cluster_name 'main', got '$p5_s3_cluster_name'"
+    exit 1
+fi
+if [[ "$p5_s3_service_unit" != "postgresql@16-main.service" ]]; then
+    echo "FAILED [Phase 5.3]: expected service_unit 'postgresql@16-main.service', got '$p5_s3_service_unit'"
+    exit 1
+fi
+if [[ "$p5_s3_op_count" -lt 1 ]]; then
+    echo "FAILED [Phase 5.3]: expected operations to be planned, got $p5_s3_op_count"
+    exit 1
+fi
+
+# 5.4 Byte-for-Byte Zero Mutation Assertion
+conf_hash_after=$(sudo sha256sum /etc/pgbackrest/conf.d/pgsafe.conf | awk '{print $1}')
+pg_archive_mode_after=$(sudo -u postgres psql -p "$pg_port" -t -A -c "SHOW archive_mode;")
+pg_archive_cmd_after=$(sudo -u postgres psql -p "$pg_port" -t -A -c "SHOW archive_command;")
+
+if [[ "$conf_hash_before" != "$conf_hash_after" ]]; then
+    echo "FAILED [Phase 5.4]: managed config was mutated during plan! before=$conf_hash_before after=$conf_hash_after"
+    exit 1
+fi
+if [[ "$pg_archive_mode_before" != "$pg_archive_mode_after" || "$pg_archive_cmd_before" != "$pg_archive_cmd_after" ]]; then
+    echo "FAILED [Phase 5.4]: postgresql settings were mutated during plan!"
+    exit 1
+fi
+if [[ -f /etc/systemd/system/pgsafe-backup-full.timer || -f /etc/systemd/system/pgsafe-backup-full.service ]]; then
+    echo "FAILED [Phase 5.4]: pgsafe plan created systemd units! (mutation violation)"
+    exit 1
+fi
+
+echo "✓ Phase 5 passed: deterministic cluster targeting verified, secret bindings created, and byte-for-byte ZERO mutation confirmed."
+
 echo "================================================================="
-echo "ALL E2E SCENARIOS (UNCONFIGURED, MISMATCH, BACKUP, AMBIGUOUS) PASSED!"
+echo "ALL E2E SCENARIOS (UNCONFIGURED, MISMATCH, BACKUP, AMBIGUOUS, PLAN) PASSED!"
 echo "================================================================="

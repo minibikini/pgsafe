@@ -1,0 +1,217 @@
+package domain
+
+import "time"
+
+const ManagedConfFilePath = "/etc/pgbackrest/conf.d/pgsafe.conf"
+
+type OperationKind string
+
+const (
+	OpPackageInstall       OperationKind = "package.install"
+	OpPostgresSetParameter OperationKind = "postgres.set_parameter"
+	OpFileWrite            OperationKind = "file.write"
+	OpStanzaCreate         OperationKind = "pgbackrest.stanza_create"
+	OpSystemdUnitWrite     OperationKind = "systemd.unit_write"
+	OpServiceRestart       OperationKind = "service.restart"
+	OpServiceReload        OperationKind = "service.reload"
+)
+
+type OperationCategory string
+
+const (
+	CategoryPackages   OperationCategory = "packages"
+	CategoryPostgres   OperationCategory = "postgresql"
+	CategoryFiles      OperationCategory = "files"
+	CategoryRepository OperationCategory = "repository"
+	CategoryScheduling OperationCategory = "scheduling"
+	CategoryService    OperationCategory = "service"
+)
+
+type OperationAction string
+
+const (
+	ActionAdd    OperationAction = "add"
+	ActionModify OperationAction = "modify"
+	ActionRemove OperationAction = "remove"
+)
+
+type ApplyMode string
+
+const (
+	ApplyImmediate ApplyMode = "immediate"
+	ApplyReload    ApplyMode = "reload"
+	ApplyRestart   ApplyMode = "restart"
+)
+
+type PackageOperation struct {
+	Name    string `json:"name"`
+	Manager string `json:"manager,omitempty"` // e.g. "apt"
+}
+
+type PostgresSettingOperation struct {
+	Name            string    `json:"name"`
+	Before          string    `json:"before"`
+	After           string    `json:"after"`
+	ApplyMode       ApplyMode `json:"apply_mode"`
+	RequiresRestart bool      `json:"requires_restart"`
+}
+
+type SecretBinding struct {
+	SourceEnv string `json:"source_env"` // e.g. "AWS_ACCESS_KEY_ID"
+	TargetKey string `json:"target_key"` // e.g. "repo1-s3-key"
+}
+
+type FileOperation struct {
+	Path           string          `json:"path"`
+	Content        string          `json:"content"`
+	Owner          string          `json:"owner,omitempty"`
+	Group          string          `json:"group,omitempty"`
+	Permissions    string          `json:"permissions,omitempty"` // e.g. "0640"
+	ExpectedHash   string          `json:"expected_hash,omitempty"`
+	MustNotExist   bool            `json:"must_not_exist,omitempty"`
+	SecretBindings []SecretBinding `json:"secret_bindings,omitempty"`
+}
+
+type StanzaOperation struct {
+	Stanza                 string `json:"stanza"`
+	TargetSystemIdentifier string `json:"target_system_identifier"`
+}
+
+type SystemdOperation struct {
+	UnitName     string `json:"unit_name"`
+	UnitType     string `json:"unit_type"` // "service" or "timer"
+	Content      string `json:"content,omitempty"`
+	OnCalendar   string `json:"on_calendar,omitempty"`
+	Enabled      bool   `json:"enabled"`
+	ExpectedHash string `json:"expected_hash,omitempty"`
+	MustNotExist bool   `json:"must_not_exist,omitempty"`
+}
+
+type ServiceOperation struct {
+	ServiceName string `json:"service_name"`           // e.g. "postgresql@16-main.service"
+	ClusterName string `json:"cluster_name,omitempty"` // e.g. "16/main"
+	Action      string `json:"action"`                 // "restart" or "reload"
+}
+
+type Operation struct {
+	ID              string                    `json:"id"`
+	Kind            OperationKind             `json:"kind"`
+	Category        OperationCategory         `json:"category"`
+	Action          OperationAction           `json:"action"`
+	Summary         string                    `json:"summary"`
+	RequiresRestart bool                      `json:"requires_restart,omitempty"`
+	RequiresReload  bool                      `json:"requires_reload,omitempty"`
+	Package         *PackageOperation         `json:"package,omitempty"`
+	PostgresSetting *PostgresSettingOperation `json:"postgres_setting,omitempty"`
+	File            *FileOperation            `json:"file,omitempty"`
+	Stanza          *StanzaOperation          `json:"stanza,omitempty"`
+	Systemd         *SystemdOperation         `json:"systemd,omitempty"`
+	Service         *ServiceOperation         `json:"service,omitempty"`
+}
+
+type RepositoryType string
+
+const (
+	RepoTypeS3    RepositoryType = "s3"
+	RepoTypePosix RepositoryType = "posix"
+)
+
+type S3AuthType string
+
+const (
+	S3AuthAuto   S3AuthType = "auto"   // IAM role / EC2 / ECS metadata (repo1-s3-key-type=auto)
+	S3AuthShared S3AuthType = "shared" // Standard AWS key / secret (repo1-s3-key-type=shared)
+)
+
+type RepositoryConfig struct {
+	Type        RepositoryType `json:"type"` // "s3" or "posix"
+	Bucket      string         `json:"bucket,omitempty"`
+	Prefix      string         `json:"prefix,omitempty"`
+	Region      string         `json:"region,omitempty"`
+	Endpoint    string         `json:"endpoint,omitempty"`
+	S3Auth      S3AuthType     `json:"s3_auth,omitempty"`       // "auto" or "shared"
+	S3KeyEnv    string         `json:"s3_key_env,omitempty"`    // reference only: "AWS_ACCESS_KEY_ID"
+	S3SecretEnv string         `json:"s3_secret_env,omitempty"` // reference only: "AWS_SECRET_ACCESS_KEY"
+	PosixPath   string         `json:"posix_path,omitempty"`    // only for RepoTypePosix
+}
+
+type BackupSchedule struct {
+	FullOnCalendar string `json:"full_on_calendar"` // e.g. "Sun *-*-* 02:00:00"
+	DiffOnCalendar string `json:"diff_on_calendar"` // e.g. "Mon..Sat *-*-* 02:00:00"
+}
+
+type DesiredConfig struct {
+	Stanza        string           `json:"stanza"`
+	Repository    RepositoryConfig `json:"repository"`
+	RetentionFull int              `json:"retention_full"`
+	RetentionDiff int              `json:"retention_diff"`
+	Schedule      BackupSchedule   `json:"schedule"`
+}
+
+type ConfigState struct {
+	ManagedFileExists bool              `json:"managed_file_exists"`
+	ManagedFilePath   string            `json:"managed_file_path"`
+	ManagedContent    string            `json:"managed_content,omitempty"`
+	ManagedHash       string            `json:"managed_hash,omitempty"`
+	Owner             string            `json:"owner,omitempty"`
+	Group             string            `json:"group,omitempty"`
+	Permissions       string            `json:"permissions,omitempty"`
+	EffectiveConfig   map[string]string `json:"effective_config,omitempty"`
+	InspectionError   string            `json:"inspection_error,omitempty"`
+}
+
+type UnitState struct {
+	Exists          bool   `json:"exists"`
+	Content         string `json:"content,omitempty"`
+	Hash            string `json:"hash,omitempty"`
+	Active          bool   `json:"active"`
+	Enabled         bool   `json:"enabled"`
+	InspectionError string `json:"inspection_error,omitempty"`
+}
+
+type SystemdState struct {
+	FullService UnitState `json:"full_service"`
+	FullTimer   UnitState `json:"full_timer"`
+	DiffService UnitState `json:"diff_service"`
+	DiffTimer   UnitState `json:"diff_timer"`
+}
+
+type HostFacts struct {
+	OSFamily     string       `json:"os_family"` // "debian", "ubuntu", "unsupported"
+	PkgManager   string       `json:"pkg_manager"`
+	SystemdState SystemdState `json:"systemd"`
+	ConfigState  ConfigState  `json:"config"`
+}
+
+type PlanningState struct {
+	Recovery Facts     `json:"recovery"`
+	Host     HostFacts `json:"host"`
+}
+
+type PlannedChanges struct {
+	TargetCluster   ClusterIdentifier `json:"target_cluster"`
+	RequiresRestart bool              `json:"requires_restart"`
+	RequiresReload  bool              `json:"requires_reload"`
+	Operations      []Operation       `json:"operations"`
+}
+
+type ClusterIdentifier struct {
+	MajorVersion     int    `json:"major_version"`
+	SystemIdentifier string `json:"system_identifier"`
+	ClusterName      string `json:"cluster_name"`
+	ServiceUnit      string `json:"service_unit"`
+	SocketDirectory  string `json:"socket_directory,omitempty"`
+	Port             int    `json:"port"`
+	ClusterUser      string `json:"cluster_user"`
+}
+
+type PlanDocument struct {
+	SchemaVersion   int               `json:"schema_version"`
+	ToolVersion     string            `json:"tool_version"`
+	GeneratedAt     time.Time         `json:"generated_at"`
+	TargetCluster   ClusterIdentifier `json:"target_cluster"`
+	CurrentStatus   RecoveryStatus    `json:"current_status"`
+	RequiresRestart bool              `json:"requires_restart"`
+	RequiresReload  bool              `json:"requires_reload"`
+	Operations      []Operation       `json:"operations"`
+}

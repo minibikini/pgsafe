@@ -347,7 +347,17 @@ func (i *Inspector) inspectViaConnection(ctx context.Context, conn Connection) (
 	}
 	pgFacts.DataDirectory = dataDir
 
-	// 4. port
+	// 4. config_file & deterministic cluster identity resolution
+	var configFile string
+	if err := conn.QueryRow(ctx, QueryConfigFile).Scan(&configFile); err == nil {
+		pgFacts.ConfigFile = strings.TrimSpace(configFile)
+		if clusterName, serviceUnit, ok := ParseDebianClusterIdentity(configFile, pgFacts.MajorVersion); ok {
+			pgFacts.ClusterName = clusterName
+			pgFacts.ServiceUnit = serviceUnit
+		}
+	}
+
+	// 5. port
 	var portStr string
 	if err := conn.QueryRow(ctx, QueryPort).Scan(&portStr); err == nil {
 		if p, err := strconv.Atoi(portStr); err == nil {

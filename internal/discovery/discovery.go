@@ -5,6 +5,7 @@ import (
 
 	"github.com/minibikini/pgsafe/internal/domain"
 	"github.com/minibikini/pgsafe/internal/exec"
+	"github.com/minibikini/pgsafe/internal/host"
 	"github.com/minibikini/pgsafe/internal/pgbackrest"
 	"github.com/minibikini/pgsafe/internal/postgres"
 	"github.com/minibikini/pgsafe/internal/recovery"
@@ -12,12 +13,14 @@ import (
 
 type Discoverer interface {
 	Discover(ctx context.Context) (domain.Facts, error)
+	DiscoverPlanningState(ctx context.Context, managedConfPath string) (domain.PlanningState, error)
 }
 
 type DefaultDiscoverer struct {
 	PGInspector         postgres.PostgresInspector
 	PgBackRestInspector pgbackrest.PgBackRestInspector
 	RecoveryInspector   recovery.Inspector
+	HostInspector       *host.Inspector
 }
 
 func NewDiscoverer(runner exec.CommandRunner) *DefaultDiscoverer {
@@ -25,6 +28,7 @@ func NewDiscoverer(runner exec.CommandRunner) *DefaultDiscoverer {
 		PGInspector:         postgres.NewInspector(runner),
 		PgBackRestInspector: pgbackrest.NewInspector(runner),
 		RecoveryInspector:   recovery.NewInspector(),
+		HostInspector:       host.NewInspector(runner),
 	}
 }
 
@@ -49,5 +53,22 @@ func (d *DefaultDiscoverer) Discover(ctx context.Context) (domain.Facts, error) 
 		WAL:        walFacts,
 		PgBackRest: pgbrFacts,
 		Recovery:   recFacts,
+	}, nil
+}
+
+func (d *DefaultDiscoverer) DiscoverPlanningState(ctx context.Context, managedConfPath string) (domain.PlanningState, error) {
+	facts, err := d.Discover(ctx)
+	if err != nil {
+		return domain.PlanningState{}, err
+	}
+
+	hostFacts, err := d.HostInspector.Inspect(ctx, managedConfPath)
+	if err != nil {
+		return domain.PlanningState{}, err
+	}
+
+	return domain.PlanningState{
+		Recovery: facts,
+		Host:     hostFacts,
 	}, nil
 }

@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 )
@@ -8,6 +9,7 @@ import (
 const (
 	QueryServerVersion    = "SHOW server_version;"
 	QueryDataDirectory    = "SHOW data_directory;"
+	QueryConfigFile       = "SHOW config_file;"
 	QueryPort             = "SHOW port;"
 	QueryWALLevel         = "SHOW wal_level;"
 	QueryArchiveMode      = "SHOW archive_mode;"
@@ -42,4 +44,36 @@ func ParseVersion(raw string) (string, int) {
 	}
 
 	return verStr, major
+}
+
+// ParseDebianClusterIdentity parses canonical Debian/Ubuntu config path
+// E.g. "/etc/postgresql/16/main/postgresql.conf" -> major=16, cluster="main", serviceUnit="postgresql@16-main.service", ok=true
+func ParseDebianClusterIdentity(configFile string, majorVersion int) (string, string, bool) {
+	configFile = strings.TrimSpace(configFile)
+	prefix := "/etc/postgresql/"
+	if !strings.HasPrefix(configFile, prefix) || !strings.HasSuffix(configFile, "/postgresql.conf") {
+		return "", "", false
+	}
+
+	trimmed := strings.TrimPrefix(configFile, prefix)
+	trimmed = strings.TrimSuffix(trimmed, "/postgresql.conf")
+	parts := strings.Split(trimmed, "/")
+	if len(parts) != 2 {
+		return "", "", false
+	}
+
+	verStr := parts[0]
+	clusterName := parts[1]
+
+	if clusterName == "" {
+		return "", "", false
+	}
+
+	verNum, err := strconv.Atoi(verStr)
+	if err != nil || (majorVersion > 0 && verNum != majorVersion) {
+		return "", "", false
+	}
+
+	serviceUnit := fmt.Sprintf("postgresql@%d-%s.service", verNum, clusterName)
+	return clusterName, serviceUnit, true
 }
