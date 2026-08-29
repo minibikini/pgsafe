@@ -3,8 +3,16 @@ go = "1.27.0"
 golangci-lint = "latest"
 
 [tasks.build]
-description = "Build pgsafe binary"
+description = "Build pgsafe binary for current OS"
 run = "go build -ldflags \"-s -w -X github.com/minibikini/pgsafe/cmd.version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)\" -o bin/pgsafe ."
+
+[tasks."build:linux"]
+description = "Build static Linux amd64 binary"
+run = "CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags \"-s -w -X github.com/minibikini/pgsafe/cmd.version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)\" -o bin/pgsafe-linux-amd64 ."
+
+[tasks."build:linux-arm64"]
+description = "Build static Linux arm64 binary"
+run = "CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags \"-s -w -X github.com/minibikini/pgsafe/cmd.version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)\" -o bin/pgsafe-linux-arm64 ."
 
 [tasks.test]
 description = "Run tests with race detector"

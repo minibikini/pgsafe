@@ -1,0 +1,343 @@
+package health
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/minibikini/pgsafe/internal/domain"
+)
+
+func evaluatePostgresRunning(facts domain.Facts) domain.CheckResult {
+	if !facts.Postgres.Running {
+		return domain.CheckResult{
+			ID:       "postgres.running",
+			Status:   domain.CheckFail,
+			Summary:  "PostgreSQL is not running",
+			Actual:   false,
+			Expected: true,
+		}
+	}
+	return domain.CheckResult{
+		ID:       "postgres.running",
+		Status:   domain.CheckPass,
+		Summary:  "PostgreSQL running",
+		Actual:   true,
+		Expected: true,
+	}
+}
+
+func evaluatePostgresInspectable(facts domain.Facts) *domain.CheckResult {
+	if !facts.Postgres.Running {
+		return nil
+	}
+	if !facts.Postgres.Inspectable {
+		return &domain.CheckResult{
+			ID:       "postgres.inspectable",
+			Status:   domain.CheckFail,
+			Summary:  "PostgreSQL cannot be inspected",
+			Actual:   false,
+			Expected: true,
+		}
+	}
+	return &domain.CheckResult{
+		ID:       "postgres.inspectable",
+		Status:   domain.CheckPass,
+		Summary:  "PostgreSQL inspectable",
+		Actual:   true,
+		Expected: true,
+	}
+}
+
+func evaluatePostgresVersion(facts domain.Facts) *domain.CheckResult {
+	if !facts.Postgres.Running || !facts.Postgres.Inspectable {
+		return nil
+	}
+	if facts.Postgres.MajorVersion >= 15 && facts.Postgres.MajorVersion <= 18 {
+		return &domain.CheckResult{
+			ID:       "postgres.version",
+			Status:   domain.CheckPass,
+			Summary:  "PostgreSQL version supported",
+			Actual:   facts.Postgres.Version,
+			Expected: "15-18",
+		}
+	}
+	return &domain.CheckResult{
+		ID:       "postgres.version",
+		Status:   domain.CheckFail,
+		Summary:  fmt.Sprintf("PostgreSQL major version %d is not supported (supported: 15-18)", facts.Postgres.MajorVersion),
+		Actual:   facts.Postgres.MajorVersion,
+		Expected: "15-18",
+	}
+}
+
+func evaluateWALLevel(facts domain.Facts) *domain.CheckResult {
+	if !facts.Postgres.Running || !facts.Postgres.Inspectable {
+		return nil
+	}
+	if facts.WAL.Level == "replica" || facts.WAL.Level == "logical" {
+		return &domain.CheckResult{
+			ID:       "postgres.wal_level",
+			Status:   domain.CheckPass,
+			Summary:  fmt.Sprintf("wal_level = %s", facts.WAL.Level),
+			Actual:   facts.WAL.Level,
+			Expected: "replica or logical",
+		}
+	}
+	return &domain.CheckResult{
+		ID:       "postgres.wal_level",
+		Status:   domain.CheckFail,
+		Summary:  fmt.Sprintf("wal_level = %s (expected replica or logical)", facts.WAL.Level),
+		Actual:   facts.WAL.Level,
+		Expected: "replica or logical",
+	}
+}
+
+func evaluateArchiveMode(facts domain.Facts) *domain.CheckResult {
+	if !facts.Postgres.Running || !facts.Postgres.Inspectable {
+		return nil
+	}
+	if facts.WAL.ArchiveMode == "on" || facts.WAL.ArchiveMode == "always" {
+		return &domain.CheckResult{
+			ID:       "wal.archive_mode",
+			Status:   domain.CheckPass,
+			Summary:  fmt.Sprintf("archive_mode = %s", facts.WAL.ArchiveMode),
+			Actual:   facts.WAL.ArchiveMode,
+			Expected: "on",
+		}
+	}
+	return &domain.CheckResult{
+		ID:       "wal.archive_mode",
+		Status:   domain.CheckFail,
+		Summary:  "archive_mode = off",
+		Actual:   facts.WAL.ArchiveMode,
+		Expected: "on",
+	}
+}
+
+func evaluateArchiveCommand(facts domain.Facts) *domain.CheckResult {
+	if !facts.Postgres.Running || !facts.Postgres.Inspectable {
+		return nil
+	}
+	if facts.WAL.ArchiveMode != "on" && facts.WAL.ArchiveMode != "always" {
+		return &domain.CheckResult{
+			ID:      "wal.archive_command",
+			Status:  domain.CheckFail,
+			Summary: "WAL archiving unavailable",
+		}
+	}
+	if facts.WAL.ArchiveCommand != "" {
+		return &domain.CheckResult{
+			ID:       "wal.archive_command",
+			Status:   domain.CheckPass,
+			Summary:  "archive_command configured",
+			Actual:   facts.WAL.ArchiveCommand,
+			Expected: "non-empty command",
+		}
+	}
+	return &domain.CheckResult{
+		ID:       "wal.archive_command",
+		Status:   domain.CheckFail,
+		Summary:  "archive_command is empty",
+		Actual:   "",
+		Expected: "non-empty command",
+	}
+}
+
+func evaluateLastArchived(facts domain.Facts) *domain.CheckResult {
+	if !facts.Postgres.Running || !facts.Postgres.Inspectable {
+		return nil
+	}
+	if facts.WAL.LastArchivedAt != nil {
+		return &domain.CheckResult{
+			ID:      "wal.last_archived",
+			Status:  domain.CheckPass,
+			Summary: fmt.Sprintf("Last WAL archived at %s", facts.WAL.LastArchivedAt.Format(time.RFC3339)),
+			Actual:  facts.WAL.LastArchivedAt.Format(time.RFC3339),
+		}
+	}
+	if facts.WAL.ArchiveMode == "on" || facts.WAL.ArchiveMode == "always" {
+		return &domain.CheckResult{
+			ID:      "wal.last_archived",
+			Status:  domain.CheckWarn,
+			Summary: "No WAL files have been archived yet",
+		}
+	}
+	return nil
+}
+
+func evaluatePgBackRestInstalled(facts domain.Facts) domain.CheckResult {
+	if facts.PgBackRest.Installed {
+		return domain.CheckResult{
+			ID:      "pgbackrest.installed",
+			Status:  domain.CheckPass,
+			Summary: "pgBackRest installed",
+			Actual:  facts.PgBackRest.Version,
+		}
+	}
+	return domain.CheckResult{
+		ID:       "pgbackrest.installed",
+		Status:   domain.CheckFail,
+		Summary:  "pgBackRest not installed",
+		Actual:   false,
+		Expected: true,
+	}
+}
+
+func evaluatePgBackRestConfigured(facts domain.Facts) *domain.CheckResult {
+	if !facts.PgBackRest.Installed {
+		return nil
+	}
+	if facts.PgBackRest.Configured {
+		summary := "pgBackRest configured"
+		if facts.PgBackRest.Stanza != "" {
+			summary = fmt.Sprintf("pgBackRest stanza '%s' configured", facts.PgBackRest.Stanza)
+		}
+		return &domain.CheckResult{
+			ID:       "pgbackrest.configured",
+			Status:   domain.CheckPass,
+			Summary:  summary,
+			Actual:   facts.PgBackRest.Stanza,
+			Expected: "configured stanza",
+		}
+	}
+	return &domain.CheckResult{
+		ID:       "pgbackrest.configured",
+		Status:   domain.CheckFail,
+		Summary:  "pgBackRest is not configured",
+		Actual:   false,
+		Expected: true,
+	}
+}
+
+func evaluatePgBackRestRepository(facts domain.Facts) *domain.CheckResult {
+	if !facts.PgBackRest.Installed || !facts.PgBackRest.Configured {
+		return nil
+	}
+	if facts.PgBackRest.RepositoryOK != nil && *facts.PgBackRest.RepositoryOK {
+		return &domain.CheckResult{
+			ID:       "pgbackrest.repository",
+			Status:   domain.CheckPass,
+			Summary:  "pgBackRest repository accessible",
+			Actual:   true,
+			Expected: true,
+		}
+	}
+	return &domain.CheckResult{
+		ID:       "pgbackrest.repository",
+		Status:   domain.CheckFail,
+		Summary:  "pgBackRest repository unreachable or invalid",
+		Actual:   false,
+		Expected: true,
+	}
+}
+
+func evaluatePgBackRestBackups(facts domain.Facts, now time.Time) []domain.CheckResult {
+	if !facts.PgBackRest.Installed || !facts.PgBackRest.Configured {
+		return []domain.CheckResult{
+			{
+				ID:       "pgbackrest.backup_exists",
+				Status:   domain.CheckFail,
+				Summary:  "No recoverable backup found",
+				Actual:   0,
+				Expected: ">= 1",
+			},
+		}
+	}
+	if facts.PgBackRest.RepositoryOK != nil && !*facts.PgBackRest.RepositoryOK {
+		return []domain.CheckResult{
+			{
+				ID:       "pgbackrest.backup_exists",
+				Status:   domain.CheckFail,
+				Summary:  "No recoverable backup found",
+				Actual:   0,
+				Expected: ">= 1",
+			},
+		}
+	}
+
+	if len(facts.PgBackRest.Backups) == 0 {
+		return []domain.CheckResult{
+			{
+				ID:       "pgbackrest.backup_exists",
+				Status:   domain.CheckFail,
+				Summary:  "No recoverable backup found",
+				Actual:   0,
+				Expected: ">= 1",
+			},
+		}
+	}
+
+	results := []domain.CheckResult{
+		{
+			ID:       "pgbackrest.backup_exists",
+			Status:   domain.CheckPass,
+			Summary:  fmt.Sprintf("Found %d recoverable backup(s)", len(facts.PgBackRest.Backups)),
+			Actual:   len(facts.PgBackRest.Backups),
+			Expected: ">= 1",
+		},
+	}
+
+	// Find latest backup
+	var latest domain.BackupFacts
+	for _, b := range facts.PgBackRest.Backups {
+		if b.StoppedAt.After(latest.StoppedAt) {
+			latest = b
+		}
+	}
+
+	age := now.Sub(latest.StoppedAt)
+	if age > 7*24*time.Hour {
+		results = append(results, domain.CheckResult{
+			ID:      "pgbackrest.latest_backup",
+			Status:  domain.CheckWarn,
+			Summary: fmt.Sprintf("Latest backup is %d days old: %s (%s)", int(age.Hours()/24), latest.Label, latest.Type),
+			Actual:  latest.StoppedAt.Format(time.RFC3339),
+		})
+	} else {
+		results = append(results, domain.CheckResult{
+			ID:      "pgbackrest.latest_backup",
+			Status:  domain.CheckPass,
+			Summary: fmt.Sprintf("Latest backup: %s (%s)", latest.Label, latest.Type),
+			Actual:  latest.Label,
+		})
+	}
+
+	return results
+}
+
+func evaluateRecoveryDrill(facts domain.Facts, now time.Time) domain.CheckResult {
+	if facts.Recovery.LastDrill == nil {
+		return domain.CheckResult{
+			ID:      "recovery.drill_exists",
+			Status:  domain.CheckSkip,
+			Summary: "Recovery drill unavailable",
+		}
+	}
+
+	if facts.Recovery.LastDrill.Status != "success" && facts.Recovery.LastDrill.Status != "pass" {
+		return domain.CheckResult{
+			ID:       "recovery.drill_exists",
+			Status:   domain.CheckFail,
+			Summary:  fmt.Sprintf("Last recovery drill failed with status '%s'", facts.Recovery.LastDrill.Status),
+			Actual:   facts.Recovery.LastDrill.Status,
+			Expected: "success",
+		}
+	}
+
+	age := now.Sub(facts.Recovery.LastDrill.FinishedAt)
+	if age > 30*24*time.Hour {
+		return domain.CheckResult{
+			ID:      "recovery.drill_age",
+			Status:  domain.CheckWarn,
+			Summary: fmt.Sprintf("Last recovery drill is %d days old", int(age.Hours()/24)),
+			Actual:  facts.Recovery.LastDrill.FinishedAt.Format(time.RFC3339),
+		}
+	}
+
+	return domain.CheckResult{
+		ID:      "recovery.drill_exists",
+		Status:  domain.CheckPass,
+		Summary: fmt.Sprintf("Recovery drill verified at %s", facts.Recovery.LastDrill.FinishedAt.Format(time.RFC3339)),
+		Actual:  facts.Recovery.LastDrill.FinishedAt.Format(time.RFC3339),
+	}
+}

@@ -11,6 +11,7 @@ type Facts struct {
 
 type PostgresFacts struct {
 	Running       bool   `json:"running"`
+	Inspectable   bool   `json:"inspectable,omitempty"`
 	Version       string `json:"version,omitempty"`
 	MajorVersion  int    `json:"major_version,omitempty"`
 	DataDirectory string `json:"data_directory,omitempty"`
