@@ -1,0 +1,19 @@
+[tools]
+go = "1.27.0"
+golangci-lint = "latest"
+
+[tasks.build]
+description = "Build pgsafe binary"
+run = "go build -ldflags \"-s -w -X github.com/minibikini/pgsafe/cmd.version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)\" -o bin/pgsafe ."
+
+[tasks.test]
+description = "Run tests with race detector"
+run = "go test -v -race ./..."
+
+[tasks.lint]
+description = "Run golangci-lint"
+run = "golangci-lint run"
+
+[tasks.check]
+description = "Run all validation checks (test + lint)"
+depends = ["test", "lint"]
