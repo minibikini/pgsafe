@@ -10,14 +10,15 @@ const (
 type OperationKind string
 
 const (
-	OpPackageInstall     OperationKind = "package.install"
+	OpPackageInstall       OperationKind = "package.install"
 	OpPostgresSetParameter OperationKind = "postgres.set_parameter"
-	OpFileWrite          OperationKind = "file.write"
-	OpSecretMaterialize  OperationKind = "secret.materialize"
-	OpStanzaCreate       OperationKind = "pgbackrest.stanza_create"
-	OpSystemdUnitWrite   OperationKind = "systemd.unit_write"
-	OpServiceRestart     OperationKind = "service.restart"
-	OpServiceReload      OperationKind = "service.reload"
+	OpFileWrite            OperationKind = "file.write"
+	OpSecretMaterialize    OperationKind = "secret.materialize"
+	OpSecretRemove         OperationKind = "secret.remove"
+	OpStanzaCreate         OperationKind = "pgbackrest.stanza_create"
+	OpSystemdUnitWrite     OperationKind = "systemd.unit_write"
+	OpServiceRestart       OperationKind = "service.restart"
+	OpServiceReload        OperationKind = "service.reload"
 )
 
 type OperationCategory string
@@ -82,7 +83,13 @@ type SecretMaterializeOperation struct {
 	Group        string          `json:"group,omitempty"`
 	Permissions  string          `json:"permissions,omitempty"` // e.g. "0640"
 	Bindings     []SecretBinding `json:"bindings"`
+	ExpectedHash string          `json:"expected_hash,omitempty"`
 	MustNotExist bool            `json:"must_not_exist,omitempty"`
+}
+
+type SecretRemoveOperation struct {
+	Path         string `json:"path"`
+	ExpectedHash string `json:"expected_hash,omitempty"`
 }
 
 type StanzaOperation struct {
@@ -96,6 +103,7 @@ type SystemdOperation struct {
 	Content      string `json:"content,omitempty"`
 	OnCalendar   string `json:"on_calendar,omitempty"`
 	Enabled      bool   `json:"enabled"`
+	Active       bool   `json:"active"`
 	ExpectedHash string `json:"expected_hash,omitempty"`
 	MustNotExist bool   `json:"must_not_exist,omitempty"`
 }
@@ -118,6 +126,7 @@ type Operation struct {
 	PostgresSetting   *PostgresSettingOperation   `json:"postgres_setting,omitempty"`
 	File              *FileOperation              `json:"file,omitempty"`
 	SecretMaterialize *SecretMaterializeOperation `json:"secret_materialize,omitempty"`
+	SecretRemove      *SecretRemoveOperation      `json:"secret_remove,omitempty"`
 	Stanza            *StanzaOperation            `json:"stanza,omitempty"`
 	Systemd           *SystemdOperation           `json:"systemd,omitempty"`
 	Service           *ServiceOperation           `json:"service,omitempty"`
@@ -175,12 +184,14 @@ type ConfigState struct {
 }
 
 type SecretConfigState struct {
-	Exists          bool   `json:"exists"`
-	Path            string `json:"path"`
-	Owner           string `json:"owner,omitempty"`
-	Group           string `json:"group,omitempty"`
-	Permissions     string `json:"permissions,omitempty"`
-	InspectionError string `json:"inspection_error,omitempty"`
+	Exists          bool              `json:"exists"`
+	Path            string            `json:"path"`
+	Hash            string            `json:"hash,omitempty"`
+	Owner           string            `json:"owner,omitempty"`
+	Group           string            `json:"group,omitempty"`
+	Permissions     string            `json:"permissions,omitempty"`
+	ParsedConfig    map[string]string `json:"parsed_config,omitempty"`
+	InspectionError string            `json:"inspection_error,omitempty"`
 }
 
 type UnitState struct {

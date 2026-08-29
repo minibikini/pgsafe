@@ -253,11 +253,11 @@ if [[ "$p5_unmgd_code" != "existing_pgbackrest_config_unmanaged" ]]; then
 fi
 echo "✓ Phase 5.2 passed: unmanaged existing pgBackRest config conflict correctly blocked planning."
 
-# 5.3 Migrate to managed config (/etc/pgbackrest/conf.d/pgsafe.conf) and plan with S3 shared auth
+# 5.3 Migrate to managed config (/etc/pgbackrest/conf.d/pgsafe.conf) with root:postgres 0640 and plan with S3 shared auth
 sudo mkdir -p /etc/pgbackrest/conf.d
 sudo cp /etc/pgbackrest.conf /etc/pgbackrest/conf.d/pgsafe.conf
 sudo chmod 0640 /etc/pgbackrest/conf.d/pgsafe.conf
-sudo chown postgres:postgres /etc/pgbackrest/conf.d/pgsafe.conf
+sudo chown root:postgres /etc/pgbackrest/conf.d/pgsafe.conf
 sudo rm -f /etc/pgbackrest.conf
 
 # Snapshot system state before plan
@@ -265,8 +265,11 @@ conf_hash_before=$(sudo sha256sum /etc/pgbackrest/conf.d/pgsafe.conf | awk '{pri
 pg_archive_mode_before=$(sudo -u postgres psql -p "$pg_port" -t -A -c "SHOW archive_mode;")
 pg_archive_cmd_before=$(sudo -u postgres psql -p "$pg_port" -t -A -c "SHOW archive_command;")
 
+export AWS_ACCESS_KEY_ID="testkey123"
+export AWS_SECRET_ACCESS_KEY="testsecret456"
+
 set +e
-p5_s3_json=$(sudo "$PGSAFE_BIN" plan --repo-type=s3 --s3-bucket=acme-backups --s3-region=eu-west-1 --s3-auth=shared --s3-key-env=AWS_ACCESS_KEY_ID --s3-secret-env=AWS_SECRET_ACCESS_KEY --json)
+p5_s3_json=$(sudo -E "$PGSAFE_BIN" plan --repo-type=s3 --s3-bucket=acme-backups --s3-region=eu-west-1 --s3-auth=shared --s3-key-env=AWS_ACCESS_KEY_ID --s3-secret-env=AWS_SECRET_ACCESS_KEY --json)
 p5_s3_exit=$?
 set -e
 

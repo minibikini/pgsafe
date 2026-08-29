@@ -3,6 +3,7 @@ package planner
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/minibikini/pgsafe/internal/domain"
@@ -250,12 +251,12 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		needsReload = true
 	}
 
-	// 9. Managed Config File (/etc/pgbackrest/conf.d/pgsafe.conf) - NEVER secrets
+	// 9. Managed Config File (/etc/pgbackrest/conf.d/pgsafe.conf) - root:postgres 0640, NEVER secrets
 	expectedContent := GeneratePgBackRestConf(cfg, pg)
 	configNeedsWrite := !state.Host.ConfigState.ManagedFileExists ||
 		strings.TrimSpace(state.Host.ConfigState.ManagedContent) != strings.TrimSpace(expectedContent) ||
 		state.Host.ConfigState.Permissions != "0640" ||
-		state.Host.ConfigState.Owner != "postgres" ||
+		state.Host.ConfigState.Owner != "root" ||
 		state.Host.ConfigState.Group != "postgres"
 
 	if configNeedsWrite {
@@ -277,7 +278,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 			File: &domain.FileOperation{
 				Path:         domain.ManagedConfFilePath,
 				Content:      expectedContent,
-				Owner:        "postgres",
+				Owner:        "root",
 				Group:        "postgres",
 				Permissions:  "0640",
 				ExpectedHash: expectedHash,
@@ -286,26 +287,43 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		})
 	}
 
-	// 10. Managed Secret Materialize Operation (/etc/pgbackrest/conf.d/pgsafe-secrets.conf)
+	// 10. Managed Secret Lifecycle (/etc/pgbackrest/conf.d/pgsafe-secrets.conf) - root:postgres 0640
 	if cfg.Repository.Type == domain.RepoTypeS3 && cfg.Repository.S3Auth == domain.S3AuthShared {
-		secretNeedsWrite := !state.Host.SecretConfigState.Exists ||
-			state.Host.SecretConfigState.Permissions != "0640" ||
-			state.Host.SecretConfigState.Owner != "postgres" ||
-			state.Host.SecretConfigState.Group != "postgres"
+		keyVal := os.Getenv(cfg.Repository.S3KeyEnv)
+		secVal := os.Getenv(cfg.Repository.S3SecretEnv)
 
-		if secretNeedsWrite {
+		// Semantic match + metadata check
+		secretsMatch := state.Host.SecretConfigState.Exists &&
+			state.Host.SecretConfigState.Permissions == "0640" &&
+			state.Host.SecretConfigState.Owner == "root" &&
+			state.Host.SecretConfigState.Group == "postgres" &&
+			state.Host.SecretConfigState.ParsedConfig != nil &&
+			state.Host.SecretConfigState.ParsedConfig["repo1-s3-key"] == keyVal &&
+			state.Host.SecretConfigState.ParsedConfig["repo1-s3-key-secret"] == secVal
+
+		if !secretsMatch {
+			action := domain.ActionAdd
+			mustNotExist := true
+			expectedHash := ""
+			if state.Host.SecretConfigState.Exists {
+				action = domain.ActionModify
+				mustNotExist = false
+				expectedHash = state.Host.SecretConfigState.Hash
+			}
+
 			ops = append(ops, domain.Operation{
 				ID:       "materialize_pgsafe_secrets",
 				Kind:     domain.OpSecretMaterialize,
 				Category: domain.CategorySecrets,
-				Action:   domain.ActionAdd,
+				Action:   action,
 				Summary:  domain.ManagedSecretsFilePath,
 				SecretMaterialize: &domain.SecretMaterializeOperation{
 					Path:         domain.ManagedSecretsFilePath,
-					Owner:        "postgres",
+					Owner:        "root",
 					Group:        "postgres",
 					Permissions:  "0640",
-					MustNotExist: !state.Host.SecretConfigState.Exists,
+					MustNotExist: mustNotExist,
+					ExpectedHash: expectedHash,
 					Bindings: []domain.SecretBinding{
 						{SourceEnv: cfg.Repository.S3KeyEnv, TargetKey: "repo1-s3-key"},
 						{SourceEnv: cfg.Repository.S3SecretEnv, TargetKey: "repo1-s3-key-secret"},
@@ -313,6 +331,19 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 				},
 			})
 		}
+	} else if state.Host.SecretConfigState.Exists {
+		// When switching away from shared S3 auth -> remove obsolete secrets file
+		ops = append(ops, domain.Operation{
+			ID:       "remove_pgsafe_secrets",
+			Kind:     domain.OpSecretRemove,
+			Category: domain.CategorySecrets,
+			Action:   domain.ActionRemove,
+			Summary:  domain.ManagedSecretsFilePath,
+			SecretRemove: &domain.SecretRemoveOperation{
+				Path:         domain.ManagedSecretsFilePath,
+				ExpectedHash: state.Host.SecretConfigState.Hash,
+			},
+		})
 	}
 
 	// 11. Stanza creation
@@ -357,8 +388,8 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		})
 	}
 
-	// full timer
-	if !sysd.FullTimer.Exists || strings.TrimSpace(sysd.FullTimer.Content) != strings.TrimSpace(fullTmrContent) || !sysd.FullTimer.Enabled {
+	// full timer (requires Existence, Content match, Enabled, and Active)
+	if !sysd.FullTimer.Exists || strings.TrimSpace(sysd.FullTimer.Content) != strings.TrimSpace(fullTmrContent) || !sysd.FullTimer.Enabled || !sysd.FullTimer.Active {
 		ops = append(ops, domain.Operation{
 			ID:       "create_full_timer",
 			Kind:     domain.OpSystemdUnitWrite,
@@ -371,6 +402,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 				Content:      fullTmrContent,
 				OnCalendar:   cfg.Schedule.FullOnCalendar,
 				Enabled:      true,
+				Active:       true,
 				MustNotExist: !sysd.FullTimer.Exists,
 				ExpectedHash: sysd.FullTimer.Hash,
 			},
@@ -395,8 +427,8 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		})
 	}
 
-	// diff timer
-	if !sysd.DiffTimer.Exists || strings.TrimSpace(sysd.DiffTimer.Content) != strings.TrimSpace(diffTmrContent) || !sysd.DiffTimer.Enabled {
+	// diff timer (requires Existence, Content match, Enabled, and Active)
+	if !sysd.DiffTimer.Exists || strings.TrimSpace(sysd.DiffTimer.Content) != strings.TrimSpace(diffTmrContent) || !sysd.DiffTimer.Enabled || !sysd.DiffTimer.Active {
 		ops = append(ops, domain.Operation{
 			ID:       "create_diff_timer",
 			Kind:     domain.OpSystemdUnitWrite,
@@ -409,6 +441,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 				Content:      diffTmrContent,
 				OnCalendar:   cfg.Schedule.DiffOnCalendar,
 				Enabled:      true,
+				Active:       true,
 				MustNotExist: !sysd.DiffTimer.Exists,
 				ExpectedHash: sysd.DiffTimer.Hash,
 			},

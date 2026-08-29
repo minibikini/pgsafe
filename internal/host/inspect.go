@@ -52,11 +52,13 @@ func (h *Inspector) Inspect(ctx context.Context, managedConfPath string) (domain
 	}
 
 	// 2. Inspect managed secrets file (/etc/pgbackrest/conf.d/pgsafe-secrets.conf)
-	if exists, _, _, owner, group, perms, err := inspectFile(domain.ManagedSecretsFilePath); exists {
+	if exists, content, hash, owner, group, perms, err := inspectFile(domain.ManagedSecretsFilePath); exists {
 		facts.SecretConfigState.Exists = true
+		facts.SecretConfigState.Hash = hash
 		facts.SecretConfigState.Owner = owner
 		facts.SecretConfigState.Group = group
 		facts.SecretConfigState.Permissions = perms
+		facts.SecretConfigState.ParsedConfig = parseSimpleINI(content)
 		if err != nil {
 			facts.SecretConfigState.InspectionError = err.Error()
 		}
@@ -146,10 +148,8 @@ func inspectUnit(ctx context.Context, runner exec.CommandRunner, unitName string
 		case "inactive", "failed", "deactivating", "unknown":
 			state.Active = false
 		default:
-			if err != nil {
-				state.InspectionError = fmt.Sprintf("systemctl is-active %s failed: %v (output: %q)", unitName, err, outActive)
-				return state
-			}
+			state.InspectionError = fmt.Sprintf("unexpected systemctl is-active %s output %q (err: %v)", unitName, outActive, err)
+			return state
 		}
 
 		// Check is-enabled
@@ -161,10 +161,8 @@ func inspectUnit(ctx context.Context, runner exec.CommandRunner, unitName string
 		case "disabled", "masked", "static", "indirect", "alias", "not-found":
 			state.Enabled = false
 		default:
-			if err != nil {
-				state.InspectionError = fmt.Sprintf("systemctl is-enabled %s failed: %v (output: %q)", unitName, err, outEnabled)
-				return state
-			}
+			state.InspectionError = fmt.Sprintf("unexpected systemctl is-enabled %s output %q (err: %v)", unitName, outEnabled, err)
+			return state
 		}
 	}
 
