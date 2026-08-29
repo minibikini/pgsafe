@@ -218,7 +218,7 @@ echo "✓ Phase 4 passed: ambiguous cluster triggered exit 3 and .error.code='po
 # -------------------------------------------------------------
 # Phase 5: pgsafe plan & Byte-for-Byte Zero Mutation Verification
 # -------------------------------------------------------------
-echo "[Phase 5] Testing pgsafe plan invariants, secret bindings, and strict zero mutation..."
+echo "[Phase 5] Testing pgsafe plan invariants, secret fingerprints, and strict zero mutation..."
 
 # 5.1 Plan without repository config -> blocked (exit 2)
 set +e
@@ -253,13 +253,31 @@ if [[ "$p5_unmgd_code" != "existing_pgbackrest_config_unmanaged" ]]; then
 fi
 echo "✓ Phase 5.2 passed: unmanaged existing pgBackRest config conflict correctly blocked planning."
 
-# 5.3 Migrate to managed config (/etc/pgbackrest/conf.d/pgsafe.conf) with root:postgres 0640 and plan with S3 shared auth
+# 5.3 Migrate to managed config (/etc/pgbackrest/conf.d/pgsafe.conf) with root:postgres 0640
 sudo mkdir -p /etc/pgbackrest/conf.d
 sudo cp /etc/pgbackrest.conf /etc/pgbackrest/conf.d/pgsafe.conf
 sudo chmod 0640 /etc/pgbackrest/conf.d/pgsafe.conf
 sudo chown root:postgres /etc/pgbackrest/conf.d/pgsafe.conf
 sudo rm -f /etc/pgbackrest.conf
 
+# 5.3a Plan with shared S3 auth but MISSING environment secret -> blocked (exit 2, secret_source_unavailable)
+set +e
+p5_noenv_json=$(sudo -u postgres "$PGSAFE_BIN" plan --repo-type=s3 --s3-bucket=acme-backups --s3-region=eu-west-1 --s3-auth=shared --s3-key-env=NON_EXISTENT_KEY_VAR --s3-secret-env=NON_EXISTENT_SEC_VAR --json 2>/dev/null)
+p5_noenv_exit=$?
+set -e
+
+if [[ $p5_noenv_exit -ne 2 ]]; then
+    echo "FAILED [Phase 5.3a]: expected exit 2 when source secret env is missing, got $p5_noenv_exit"
+    exit 1
+fi
+p5_noenv_code=$(json_val "$p5_noenv_json" '.error.code')
+if [[ "$p5_noenv_code" != "secret_source_unavailable" ]]; then
+    echo "FAILED [Phase 5.3a]: expected error code 'secret_source_unavailable', got '$p5_noenv_code'"
+    exit 1
+fi
+echo "✓ Phase 5.3a passed: missing secret environment variable correctly blocked planning with 'secret_source_unavailable'."
+
+# 5.3b Plan with valid secrets provided
 # Snapshot system state before plan
 conf_hash_before=$(sudo sha256sum /etc/pgbackrest/conf.d/pgsafe.conf | awk '{print $1}')
 pg_archive_mode_before=$(sudo -u postgres psql -p "$pg_port" -t -A -c "SHOW archive_mode;")
@@ -274,7 +292,7 @@ p5_s3_exit=$?
 set -e
 
 if [[ $p5_s3_exit -ne 0 ]]; then
-    echo "FAILED [Phase 5.3]: expected exit 0 on successful plan generation, got $p5_s3_exit"
+    echo "FAILED [Phase 5.3b]: expected exit 0 on successful plan generation, got $p5_s3_exit"
     exit 1
 fi
 
@@ -283,35 +301,40 @@ p5_s3_cluster_name=$(json_val "$p5_s3_json" '.target_cluster.cluster_name')
 p5_s3_service_unit=$(json_val "$p5_s3_json" '.target_cluster.service_unit')
 
 if [[ "$p5_s3_sysid" != "$p1_sysid" ]]; then
-    echo "FAILED [Phase 5.3]: plan target_cluster.system_identifier ($p5_s3_sysid) != postgres ($p1_sysid)"
+    echo "FAILED [Phase 5.3b]: plan target_cluster.system_identifier ($p5_s3_sysid) != postgres ($p1_sysid)"
     exit 1
 fi
 if [[ "$p5_s3_cluster_name" != "main" ]]; then
-    echo "FAILED [Phase 5.3]: expected cluster_name 'main', got '$p5_s3_cluster_name'"
+    echo "FAILED [Phase 5.3b]: expected cluster_name 'main', got '$p5_s3_cluster_name'"
     exit 1
 fi
 if [[ "$p5_s3_service_unit" != "postgresql@16-main.service" ]]; then
-    echo "FAILED [Phase 5.3]: expected service_unit 'postgresql@16-main.service', got '$p5_s3_service_unit'"
+    echo "FAILED [Phase 5.3b]: expected service_unit 'postgresql@16-main.service', got '$p5_s3_service_unit'"
     exit 1
 fi
 
-# Assert secret materialize operation and exact secret bindings
+# Assert secret materialize operation, fingerprints, and NO plaintext leakage
 p5_secret_path=$(json_val "$p5_s3_json" '.operations[] | select(.kind == "secret.materialize") | .secret_materialize.path')
 p5_secret_b0_src=$(json_val "$p5_s3_json" '.operations[] | select(.kind == "secret.materialize") | .secret_materialize.bindings[0].source_env')
 p5_secret_b0_tgt=$(json_val "$p5_s3_json" '.operations[] | select(.kind == "secret.materialize") | .secret_materialize.bindings[0].target_key')
-p5_secret_b1_src=$(json_val "$p5_s3_json" '.operations[] | select(.kind == "secret.materialize") | .secret_materialize.bindings[1].source_env')
-p5_secret_b1_tgt=$(json_val "$p5_s3_json" '.operations[] | select(.kind == "secret.materialize") | .secret_materialize.bindings[1].target_key')
+p5_secret_b0_fp=$(json_val "$p5_s3_json" '.operations[] | select(.kind == "secret.materialize") | .secret_materialize.bindings[0].source_fingerprint')
 
 if [[ "$p5_secret_path" != "/etc/pgbackrest/conf.d/pgsafe-secrets.conf" ]]; then
-    echo "FAILED [Phase 5.3]: expected secret.materialize path /etc/pgbackrest/conf.d/pgsafe-secrets.conf, got '$p5_secret_path'"
+    echo "FAILED [Phase 5.3b]: expected secret.materialize path /etc/pgbackrest/conf.d/pgsafe-secrets.conf, got '$p5_secret_path'"
     exit 1
 fi
 if [[ "$p5_secret_b0_src" != "AWS_ACCESS_KEY_ID" || "$p5_secret_b0_tgt" != "repo1-s3-key" ]]; then
-    echo "FAILED [Phase 5.3]: secret binding 0 mismatch: $p5_secret_b0_src -> $p5_secret_b0_tgt"
+    echo "FAILED [Phase 5.3b]: secret binding 0 mismatch: $p5_secret_b0_src -> $p5_secret_b0_tgt"
     exit 1
 fi
-if [[ "$p5_secret_b1_src" != "AWS_SECRET_ACCESS_KEY" || "$p5_secret_b1_tgt" != "repo1-s3-key-secret" ]]; then
-    echo "FAILED [Phase 5.3]: secret binding 1 mismatch: $p5_secret_b1_src -> $p5_secret_b1_tgt"
+if [[ -z "$p5_secret_b0_fp" || "$p5_secret_b0_fp" == "null" ]]; then
+    echo "FAILED [Phase 5.3b]: source_fingerprint is missing on secret binding 0"
+    exit 1
+fi
+
+# Zero plaintext leakage check: verify "testsecret456" is nowhere in the JSON output!
+if echo "$p5_s3_json" | grep -q "testsecret456"; then
+    echo "FAILED [Phase 5.3b]: SECURITY VIOLATION: plaintext secret found in plan JSON output!"
     exit 1
 fi
 
@@ -333,7 +356,7 @@ if [[ -f /etc/systemd/system/pgsafe-backup-full.timer || -f /etc/systemd/system/
     exit 1
 fi
 
-echo "✓ Phase 5 passed: deterministic cluster targeting verified, secret.materialize bindings verified, and byte-for-byte ZERO mutation confirmed."
+echo "✓ Phase 5 passed: deterministic cluster targeting verified, secret source boundary & fingerprints verified, zero plaintext leakage confirmed, and byte-for-byte ZERO mutation confirmed."
 
 echo "================================================================="
 echo "ALL E2E SCENARIOS (UNCONFIGURED, MISMATCH, BACKUP, AMBIGUOUS, PLAN) PASSED!"

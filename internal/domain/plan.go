@@ -63,8 +63,9 @@ type PostgresSettingOperation struct {
 }
 
 type SecretBinding struct {
-	SourceEnv string `json:"source_env"` // e.g. "AWS_ACCESS_KEY_ID"
-	TargetKey string `json:"target_key"` // e.g. "repo1-s3-key"
+	SourceEnv         string `json:"source_env"`
+	TargetKey         string `json:"target_key"`
+	SourceFingerprint string `json:"source_fingerprint"` // sha256 of secret value (never plaintext)
 }
 
 type FileOperation struct {
@@ -184,14 +185,27 @@ type ConfigState struct {
 }
 
 type SecretConfigState struct {
-	Exists          bool              `json:"exists"`
-	Path            string            `json:"path"`
-	Hash            string            `json:"hash,omitempty"`
-	Owner           string            `json:"owner,omitempty"`
-	Group           string            `json:"group,omitempty"`
-	Permissions     string            `json:"permissions,omitempty"`
-	ParsedConfig    map[string]string `json:"parsed_config,omitempty"`
-	InspectionError string            `json:"inspection_error,omitempty"`
+	Exists          bool   `json:"exists"`
+	Path            string `json:"path"`
+	Hash            string `json:"hash,omitempty"`
+	Owner           string `json:"owner,omitempty"`
+	Group           string `json:"group,omitempty"`
+	Permissions     string `json:"permissions,omitempty"`
+	InspectionError string `json:"inspection_error,omitempty"`
+}
+
+type ResolvedSecretBinding struct {
+	SourceEnv         string `json:"source_env"`
+	TargetKey         string `json:"target_key"`
+	SourceFingerprint string `json:"source_fingerprint"` // sha256 of value (never plaintext)
+	MatchesExisting   bool   `json:"matches_existing"`    // true if value in existing file matches source env
+}
+
+type SecretSourceState struct {
+	Available       bool                    `json:"available"`
+	UnavailableEnv  string                  `json:"unavailable_env,omitempty"`
+	Bindings        []ResolvedSecretBinding `json:"bindings,omitempty"`
+	InspectionError string                  `json:"inspection_error,omitempty"`
 }
 
 type UnitState struct {
@@ -216,6 +230,7 @@ type HostFacts struct {
 	SystemdState      SystemdState      `json:"systemd"`
 	ConfigState       ConfigState       `json:"config"`
 	SecretConfigState SecretConfigState `json:"secret_config"`
+	SecretSource      SecretSourceState `json:"secret_source"`
 }
 
 type PlanningState struct {

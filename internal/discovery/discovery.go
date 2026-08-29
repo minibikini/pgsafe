@@ -13,7 +13,7 @@ import (
 
 type Discoverer interface {
 	Discover(ctx context.Context) (domain.Facts, error)
-	DiscoverPlanningState(ctx context.Context, managedConfPath string) (domain.PlanningState, error)
+	DiscoverPlanningState(ctx context.Context, managedConfPath string, repoCfg domain.RepositoryConfig) (domain.PlanningState, error)
 }
 
 type DefaultDiscoverer struct {
@@ -56,13 +56,13 @@ func (d *DefaultDiscoverer) Discover(ctx context.Context) (domain.Facts, error) 
 	}, nil
 }
 
-func (d *DefaultDiscoverer) DiscoverPlanningState(ctx context.Context, managedConfPath string) (domain.PlanningState, error) {
+func (d *DefaultDiscoverer) DiscoverPlanningState(ctx context.Context, managedConfPath string, repoCfg domain.RepositoryConfig) (domain.PlanningState, error) {
 	facts, err := d.Discover(ctx)
 	if err != nil {
 		return domain.PlanningState{}, err
 	}
 
-	hostFacts, err := d.HostInspector.Inspect(ctx, managedConfPath)
+	hostFacts, err := d.HostInspector.Inspect(ctx, managedConfPath, repoCfg)
 	if err != nil {
 		return domain.PlanningState{}, err
 	}

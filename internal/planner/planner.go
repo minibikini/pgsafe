@@ -3,7 +3,6 @@ package planner
 import (
 	"bytes"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/minibikini/pgsafe/internal/domain"
@@ -42,6 +41,12 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		return changes, &domain.OpError{
 			Code:    "config_inspection_failed",
 			Message: fmt.Sprintf("cannot plan: %s", state.Host.SecretConfigState.InspectionError),
+		}
+	}
+	if state.Host.SecretSource.InspectionError != "" {
+		return changes, &domain.OpError{
+			Code:    "secret_source_failed",
+			Message: fmt.Sprintf("cannot plan: %s", state.Host.SecretSource.InspectionError),
 		}
 	}
 	if err := checkUnitInspection(state.Host.SystemdState); err != nil {
@@ -124,6 +129,12 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 				return changes, &domain.OpError{
 					Code:    "s3_secret_env_required",
 					Message: "s3-secret-env is required when s3-auth is shared",
+				}
+			}
+			if !state.Host.SecretSource.Available {
+				return changes, &domain.OpError{
+					Code:    "secret_source_unavailable",
+					Message: fmt.Sprintf("required secret source environment variable %q is missing or empty", state.Host.SecretSource.UnavailableEnv),
 				}
 			}
 		default:
@@ -289,17 +300,19 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 
 	// 10. Managed Secret Lifecycle (/etc/pgbackrest/conf.d/pgsafe-secrets.conf) - root:postgres 0640
 	if cfg.Repository.Type == domain.RepoTypeS3 && cfg.Repository.S3Auth == domain.S3AuthShared {
-		keyVal := os.Getenv(cfg.Repository.S3KeyEnv)
-		secVal := os.Getenv(cfg.Repository.S3SecretEnv)
+		allBindingsMatch := len(state.Host.SecretSource.Bindings) > 0
+		for _, b := range state.Host.SecretSource.Bindings {
+			if !b.MatchesExisting {
+				allBindingsMatch = false
+				break
+			}
+		}
 
-		// Semantic match + metadata check
 		secretsMatch := state.Host.SecretConfigState.Exists &&
 			state.Host.SecretConfigState.Permissions == "0640" &&
 			state.Host.SecretConfigState.Owner == "root" &&
 			state.Host.SecretConfigState.Group == "postgres" &&
-			state.Host.SecretConfigState.ParsedConfig != nil &&
-			state.Host.SecretConfigState.ParsedConfig["repo1-s3-key"] == keyVal &&
-			state.Host.SecretConfigState.ParsedConfig["repo1-s3-key-secret"] == secVal
+			allBindingsMatch
 
 		if !secretsMatch {
 			action := domain.ActionAdd
@@ -309,6 +322,15 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 				action = domain.ActionModify
 				mustNotExist = false
 				expectedHash = state.Host.SecretConfigState.Hash
+			}
+
+			var bindings []domain.SecretBinding
+			for _, b := range state.Host.SecretSource.Bindings {
+				bindings = append(bindings, domain.SecretBinding{
+					SourceEnv:         b.SourceEnv,
+					TargetKey:         b.TargetKey,
+					SourceFingerprint: b.SourceFingerprint,
+				})
 			}
 
 			ops = append(ops, domain.Operation{
@@ -324,10 +346,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 					Permissions:  "0640",
 					MustNotExist: mustNotExist,
 					ExpectedHash: expectedHash,
-					Bindings: []domain.SecretBinding{
-						{SourceEnv: cfg.Repository.S3KeyEnv, TargetKey: "repo1-s3-key"},
-						{SourceEnv: cfg.Repository.S3SecretEnv, TargetKey: "repo1-s3-key-secret"},
-					},
+					Bindings:     bindings,
 				},
 			})
 		}

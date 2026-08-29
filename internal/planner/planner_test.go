@@ -51,6 +51,23 @@ func TestPlanner_UnconfiguredToDesired_S3_Shared(t *testing.T) {
 			SecretConfigState: domain.SecretConfigState{
 				Exists: false,
 			},
+			SecretSource: domain.SecretSourceState{
+				Available: true,
+				Bindings: []domain.ResolvedSecretBinding{
+					{
+						SourceEnv:         "AWS_ACCESS_KEY_ID",
+						TargetKey:         "repo1-s3-key",
+						SourceFingerprint: "fp_key_123",
+						MatchesExisting:   false,
+					},
+					{
+						SourceEnv:         "AWS_SECRET_ACCESS_KEY",
+						TargetKey:         "repo1-s3-key-secret",
+						SourceFingerprint: "fp_sec_456",
+						MatchesExisting:   false,
+					},
+				},
+			},
 			SystemdState: domain.SystemdState{
 				FullService: domain.UnitState{Exists: false},
 				FullTimer:   domain.UnitState{Exists: false},
@@ -127,6 +144,9 @@ func TestPlanner_UnconfiguredToDesired_S3_Shared(t *testing.T) {
 	if secretOp.SecretMaterialize.Owner != "root" || secretOp.SecretMaterialize.Group != "postgres" || secretOp.SecretMaterialize.Permissions != "0640" {
 		t.Errorf("expected root:postgres 0640 on materialize_pgsafe_secrets, got: %+v", secretOp.SecretMaterialize)
 	}
+	if secretOp.SecretMaterialize.Bindings[0].SourceFingerprint != "fp_key_123" {
+		t.Errorf("expected fingerprint fp_key_123, got: %s", secretOp.SecretMaterialize.Bindings[0].SourceFingerprint)
+	}
 	if !secretOp.SecretMaterialize.MustNotExist {
 		t.Errorf("expected MustNotExist=true for fresh secret materialization")
 	}
@@ -137,11 +157,54 @@ func TestPlanner_UnconfiguredToDesired_S3_Shared(t *testing.T) {
 	}
 }
 
-func TestPlanner_SecretRotation_TriggersRematerialize(t *testing.T) {
+func TestPlanner_SecretSourceUnavailable_BlocksPlanning(t *testing.T) {
 	p := planner.NewPlanner()
 
-	t.Setenv("MY_AWS_KEY", "new-key-123")
-	t.Setenv("MY_AWS_SEC", "new-secret-456")
+	state := domain.PlanningState{
+		Recovery: domain.Facts{
+			Postgres: domain.PostgresFacts{
+				Running:          true,
+				Inspectable:      true,
+				MajorVersion:     16,
+				ConfigFile:       "/etc/postgresql/16/main/postgresql.conf",
+				ClusterName:      "main",
+				ServiceUnit:      "postgresql@16-main.service",
+				SystemIdentifier: "1234567890",
+			},
+		},
+		Host: domain.HostFacts{
+			OSFamily: "debian",
+			SecretSource: domain.SecretSourceState{
+				Available:      false,
+				UnavailableEnv: "AWS_ACCESS_KEY_ID",
+			},
+		},
+	}
+
+	cfg := domain.DesiredConfig{
+		Stanza: "main",
+		Repository: domain.RepositoryConfig{
+			Type:        domain.RepoTypeS3,
+			Bucket:      "my-bucket",
+			S3Auth:      domain.S3AuthShared,
+			S3KeyEnv:    "AWS_ACCESS_KEY_ID",
+			S3SecretEnv: "AWS_SECRET_ACCESS_KEY",
+		},
+	}
+
+	_, err := p.Plan(state, cfg)
+	if err == nil {
+		t.Fatalf("expected error when secret source is unavailable")
+	}
+
+	var opErr *domain.OpError
+	if !errors.As(err, &opErr) || opErr.Code != "secret_source_unavailable" {
+		t.Errorf("expected error code secret_source_unavailable, got: %v", err)
+	}
+}
+
+func TestPlanner_SecretRotation_TriggersRematerialize(t *testing.T) {
+	p := planner.NewPlanner()
 
 	cfg := domain.DesiredConfig{
 		Stanza: "main",
@@ -207,9 +270,22 @@ func TestPlanner_SecretRotation_TriggersRematerialize(t *testing.T) {
 				Owner:       "root",
 				Group:       "postgres",
 				Permissions: "0640",
-				ParsedConfig: map[string]string{
-					"repo1-s3-key":        "old-key",
-					"repo1-s3-key-secret": "old-secret", // Differs from new-secret-456!
+			},
+			SecretSource: domain.SecretSourceState{
+				Available: true,
+				Bindings: []domain.ResolvedSecretBinding{
+					{
+						SourceEnv:         "MY_AWS_KEY",
+						TargetKey:         "repo1-s3-key",
+						SourceFingerprint: "new_fp_key",
+						MatchesExisting:   true,
+					},
+					{
+						SourceEnv:         "MY_AWS_SEC",
+						TargetKey:         "repo1-s3-key-secret",
+						SourceFingerprint: "new_fp_sec",
+						MatchesExisting:   false, // Rotated!
+					},
 				},
 			},
 			SystemdState: domain.SystemdState{
@@ -236,6 +312,9 @@ func TestPlanner_SecretRotation_TriggersRematerialize(t *testing.T) {
 	}
 	if op.SecretMaterialize.ExpectedHash != "oldhash123" || op.SecretMaterialize.MustNotExist {
 		t.Errorf("expected ExpectedHash=oldhash123 and MustNotExist=false, got: %+v", op.SecretMaterialize)
+	}
+	if op.SecretMaterialize.Bindings[1].SourceFingerprint != "new_fp_sec" {
+		t.Errorf("expected SourceFingerprint=new_fp_sec, got: %+v", op.SecretMaterialize.Bindings[1])
 	}
 }
 
@@ -412,9 +491,6 @@ func TestPlanner_InactiveTimer_TriggersSystemdUnitWrite(t *testing.T) {
 func TestPlanner_Idempotent_AlreadyDesired(t *testing.T) {
 	p := planner.NewPlanner()
 
-	t.Setenv("MY_KEY", "key1")
-	t.Setenv("MY_SEC", "sec1")
-
 	cfg := domain.DesiredConfig{
 		Stanza: "main",
 		Repository: domain.RepositoryConfig{
@@ -489,9 +565,22 @@ func TestPlanner_Idempotent_AlreadyDesired(t *testing.T) {
 				Owner:       "root",
 				Group:       "postgres",
 				Permissions: "0640",
-				ParsedConfig: map[string]string{
-					"repo1-s3-key":        "key1",
-					"repo1-s3-key-secret": "sec1",
+			},
+			SecretSource: domain.SecretSourceState{
+				Available: true,
+				Bindings: []domain.ResolvedSecretBinding{
+					{
+						SourceEnv:         "MY_KEY",
+						TargetKey:         "repo1-s3-key",
+						SourceFingerprint: "fp_key",
+						MatchesExisting:   true,
+					},
+					{
+						SourceEnv:         "MY_SEC",
+						TargetKey:         "repo1-s3-key-secret",
+						SourceFingerprint: "fp_sec",
+						MatchesExisting:   true,
+					},
 				},
 			},
 			SystemdState: domain.SystemdState{

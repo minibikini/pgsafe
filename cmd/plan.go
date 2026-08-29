@@ -103,7 +103,7 @@ var planCmd = &cobra.Command{
 			},
 		}
 
-		state, err := discoverer.DiscoverPlanningState(cmd.Context(), domain.ManagedConfFilePath)
+		state, err := discoverer.DiscoverPlanningState(cmd.Context(), domain.ManagedConfFilePath, desiredCfg.Repository)
 		if err != nil {
 			if planJSON {
 				_ = output.RenderErrorJSON(cmd.OutOrStdout(), err)

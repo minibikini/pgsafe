@@ -16,14 +16,18 @@ import (
 )
 
 type Inspector struct {
-	Runner exec.CommandRunner
+	Runner    exec.CommandRunner
+	EnvGetter func(string) string
 }
 
 func NewInspector(runner exec.CommandRunner) *Inspector {
-	return &Inspector{Runner: runner}
+	return &Inspector{
+		Runner:    runner,
+		EnvGetter: os.Getenv,
+	}
 }
 
-func (h *Inspector) Inspect(ctx context.Context, managedConfPath string) (domain.HostFacts, error) {
+func (h *Inspector) Inspect(ctx context.Context, managedConfPath string, repoCfg domain.RepositoryConfig) (domain.HostFacts, error) {
 	facts := domain.HostFacts{
 		OSFamily:   detectOSFamily(),
 		PkgManager: "apt",
@@ -51,14 +55,15 @@ func (h *Inspector) Inspect(ctx context.Context, managedConfPath string) (domain
 		facts.ConfigState.InspectionError = err.Error()
 	}
 
-	// 2. Inspect managed secrets file (/etc/pgbackrest/conf.d/pgsafe-secrets.conf)
+	// 2. Inspect managed secrets file metadata & fingerprints (/etc/pgbackrest/conf.d/pgsafe-secrets.conf)
+	var existingSecretContent string
 	if exists, content, hash, owner, group, perms, err := inspectFile(domain.ManagedSecretsFilePath); exists {
 		facts.SecretConfigState.Exists = true
 		facts.SecretConfigState.Hash = hash
 		facts.SecretConfigState.Owner = owner
 		facts.SecretConfigState.Group = group
 		facts.SecretConfigState.Permissions = perms
-		facts.SecretConfigState.ParsedConfig = parseSimpleINI(content)
+		existingSecretContent = content
 		if err != nil {
 			facts.SecretConfigState.InspectionError = err.Error()
 		}
@@ -66,7 +71,14 @@ func (h *Inspector) Inspect(ctx context.Context, managedConfPath string) (domain
 		facts.SecretConfigState.InspectionError = err.Error()
 	}
 
-	// 3. Inspect systemd services and timers
+	// 3. Resolve secret source state in I/O boundary (Never exposes plaintext in domain model)
+	envGetter := h.EnvGetter
+	if envGetter == nil {
+		envGetter = os.Getenv
+	}
+	facts.SecretSource = resolveSecretSources(envGetter, existingSecretContent, repoCfg)
+
+	// 4. Inspect systemd services and timers
 	runner := h.Runner
 	if runner == nil {
 		runner = exec.Runner{}
@@ -78,6 +90,59 @@ func (h *Inspector) Inspect(ctx context.Context, managedConfPath string) (domain
 	facts.SystemdState.DiffTimer = inspectUnit(ctx, runner, "pgsafe-backup-diff.timer")
 
 	return facts, nil
+}
+
+func resolveSecretSources(envGetter func(string) string, existingContent string, repoCfg domain.RepositoryConfig) domain.SecretSourceState {
+	var state domain.SecretSourceState
+
+	if repoCfg.Type != domain.RepoTypeS3 || repoCfg.S3Auth != domain.S3AuthShared {
+		state.Available = true
+		return state
+	}
+
+	if repoCfg.S3KeyEnv == "" || repoCfg.S3SecretEnv == "" {
+		// Validation in planner will handle missing flag errors
+		state.Available = true
+		return state
+	}
+
+	existingMap := parseSimpleINI(existingContent)
+
+	keyVal := envGetter(repoCfg.S3KeyEnv)
+	if keyVal == "" {
+		state.Available = false
+		state.UnavailableEnv = repoCfg.S3KeyEnv
+		return state
+	}
+	keyFP := hashString(keyVal)
+	keyMatches := existingMap["repo1-s3-key"] != "" && hashString(existingMap["repo1-s3-key"]) == keyFP
+
+	secVal := envGetter(repoCfg.S3SecretEnv)
+	if secVal == "" {
+		state.Available = false
+		state.UnavailableEnv = repoCfg.S3SecretEnv
+		return state
+	}
+	secFP := hashString(secVal)
+	secMatches := existingMap["repo1-s3-key-secret"] != "" && hashString(existingMap["repo1-s3-key-secret"]) == secFP
+
+	state.Available = true
+	state.Bindings = []domain.ResolvedSecretBinding{
+		{
+			SourceEnv:         repoCfg.S3KeyEnv,
+			TargetKey:         "repo1-s3-key",
+			SourceFingerprint: keyFP,
+			MatchesExisting:   keyMatches,
+		},
+		{
+			SourceEnv:         repoCfg.S3SecretEnv,
+			TargetKey:         "repo1-s3-key-secret",
+			SourceFingerprint: secFP,
+			MatchesExisting:   secMatches,
+		},
+	}
+
+	return state
 }
 
 func inspectFile(path string) (bool, string, string, string, string, string, error) {
