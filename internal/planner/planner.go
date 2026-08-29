@@ -300,11 +300,20 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 
 	// 10. Managed Secret Lifecycle (/etc/pgbackrest/conf.d/pgsafe-secrets.conf) - root:postgres 0640
 	if cfg.Repository.Type == domain.RepoTypeS3 && cfg.Repository.S3Auth == domain.S3AuthShared {
-		allBindingsMatch := len(state.Host.SecretSource.Bindings) > 0
+		// Strict invariant check: must have exactly 2 bindings targeting repo1-s3-key and repo1-s3-key-secret
+		var hasKey, hasSec bool
 		for _, b := range state.Host.SecretSource.Bindings {
-			if !b.MatchesExisting {
-				allBindingsMatch = false
-				break
+			if b.TargetKey == "repo1-s3-key" {
+				hasKey = true
+			}
+			if b.TargetKey == "repo1-s3-key-secret" {
+				hasSec = true
+			}
+		}
+		if len(state.Host.SecretSource.Bindings) != 2 || !hasKey || !hasSec {
+			return changes, &domain.OpError{
+				Code:    "secret_bindings_invalid",
+				Message: "invalid secret bindings: expected exactly 2 bindings targeting repo1-s3-key and repo1-s3-key-secret",
 			}
 		}
 
@@ -312,7 +321,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 			state.Host.SecretConfigState.Permissions == "0640" &&
 			state.Host.SecretConfigState.Owner == "root" &&
 			state.Host.SecretConfigState.Group == "postgres" &&
-			allBindingsMatch
+			state.Host.SecretSource.ExistingContentMatches
 
 		if !secretsMatch {
 			action := domain.ActionAdd

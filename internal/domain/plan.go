@@ -202,10 +202,11 @@ type ResolvedSecretBinding struct {
 }
 
 type SecretSourceState struct {
-	Available       bool                    `json:"available"`
-	UnavailableEnv  string                  `json:"unavailable_env,omitempty"`
-	Bindings        []ResolvedSecretBinding `json:"bindings,omitempty"`
-	InspectionError string                  `json:"inspection_error,omitempty"`
+	Available              bool                    `json:"available"`
+	UnavailableEnv         string                  `json:"unavailable_env,omitempty"`
+	ExistingContentMatches bool                    `json:"existing_content_matches"`
+	Bindings               []ResolvedSecretBinding `json:"bindings,omitempty"`
+	InspectionError        string                  `json:"inspection_error,omitempty"`
 }
 
 type UnitState struct {

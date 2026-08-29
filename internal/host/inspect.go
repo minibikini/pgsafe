@@ -126,6 +126,10 @@ func resolveSecretSources(envGetter func(string) string, existingContent string,
 	secFP := hashString(secVal)
 	secMatches := existingMap["repo1-s3-key-secret"] != "" && hashString(existingMap["repo1-s3-key-secret"]) == secFP
 
+	// Exact canonical content match check in memory (protects against extraneous pgBackRest directives in secret file)
+	canonicalContent := fmt.Sprintf("[global]\nrepo1-s3-key=%s\nrepo1-s3-key-secret=%s\n", keyVal, secVal)
+	state.ExistingContentMatches = (strings.TrimSpace(existingContent) == strings.TrimSpace(canonicalContent))
+
 	state.Available = true
 	state.Bindings = []domain.ResolvedSecretBinding{
 		{

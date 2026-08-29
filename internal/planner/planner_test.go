@@ -52,7 +52,8 @@ func TestPlanner_UnconfiguredToDesired_S3_Shared(t *testing.T) {
 				Exists: false,
 			},
 			SecretSource: domain.SecretSourceState{
-				Available: true,
+				Available:              true,
+				ExistingContentMatches: false,
 				Bindings: []domain.ResolvedSecretBinding{
 					{
 						SourceEnv:         "AWS_ACCESS_KEY_ID",
@@ -203,7 +204,7 @@ func TestPlanner_SecretSourceUnavailable_BlocksPlanning(t *testing.T) {
 	}
 }
 
-func TestPlanner_SecretRotation_TriggersRematerialize(t *testing.T) {
+func TestPlanner_SecretExtraneousDirectives_TriggersRematerialize(t *testing.T) {
 	p := planner.NewPlanner()
 
 	cfg := domain.DesiredConfig{
@@ -272,19 +273,20 @@ func TestPlanner_SecretRotation_TriggersRematerialize(t *testing.T) {
 				Permissions: "0640",
 			},
 			SecretSource: domain.SecretSourceState{
-				Available: true,
+				Available:              true,
+				ExistingContentMatches: false, // File has extra foreign directives!
 				Bindings: []domain.ResolvedSecretBinding{
 					{
 						SourceEnv:         "MY_AWS_KEY",
 						TargetKey:         "repo1-s3-key",
-						SourceFingerprint: "new_fp_key",
+						SourceFingerprint: "fp_key",
 						MatchesExisting:   true,
 					},
 					{
 						SourceEnv:         "MY_AWS_SEC",
 						TargetKey:         "repo1-s3-key-secret",
-						SourceFingerprint: "new_fp_sec",
-						MatchesExisting:   false, // Rotated!
+						SourceFingerprint: "fp_sec",
+						MatchesExisting:   true,
 					},
 				},
 			},
@@ -303,18 +305,70 @@ func TestPlanner_SecretRotation_TriggersRematerialize(t *testing.T) {
 	}
 
 	if len(changes.Operations) != 1 {
-		t.Fatalf("expected exactly 1 operation for secret rotation, got: %+v", changes.Operations)
+		t.Fatalf("expected exactly 1 operation for secret rematerialization, got: %+v", changes.Operations)
 	}
 
 	op := changes.Operations[0]
 	if op.Kind != domain.OpSecretMaterialize || op.Action != domain.ActionModify {
 		t.Errorf("expected secret.materialize with ActionModify, got: %+v", op)
 	}
-	if op.SecretMaterialize.ExpectedHash != "oldhash123" || op.SecretMaterialize.MustNotExist {
-		t.Errorf("expected ExpectedHash=oldhash123 and MustNotExist=false, got: %+v", op.SecretMaterialize)
+	if op.SecretMaterialize.ExpectedHash != "oldhash123" {
+		t.Errorf("expected ExpectedHash=oldhash123, got: %+v", op.SecretMaterialize)
 	}
-	if op.SecretMaterialize.Bindings[1].SourceFingerprint != "new_fp_sec" {
-		t.Errorf("expected SourceFingerprint=new_fp_sec, got: %+v", op.SecretMaterialize.Bindings[1])
+}
+
+func TestPlanner_InvalidSecretBindings_ReturnsError(t *testing.T) {
+	p := planner.NewPlanner()
+
+	state := domain.PlanningState{
+		Recovery: domain.Facts{
+			Postgres: domain.PostgresFacts{
+				Running:          true,
+				Inspectable:      true,
+				MajorVersion:     16,
+				ConfigFile:       "/etc/postgresql/16/main/postgresql.conf",
+				ClusterName:      "main",
+				ServiceUnit:      "postgresql@16-main.service",
+				SystemIdentifier: "1234567890",
+			},
+		},
+		Host: domain.HostFacts{
+			OSFamily: "debian",
+			SecretSource: domain.SecretSourceState{
+				Available:              true,
+				ExistingContentMatches: true,
+				Bindings: []domain.ResolvedSecretBinding{
+					{
+						SourceEnv:         "MY_AWS_KEY",
+						TargetKey:         "repo1-s3-key",
+						SourceFingerprint: "fp_key",
+						MatchesExisting:   true,
+					},
+					// Missing second binding!
+				},
+			},
+		},
+	}
+
+	cfg := domain.DesiredConfig{
+		Stanza: "main",
+		Repository: domain.RepositoryConfig{
+			Type:        domain.RepoTypeS3,
+			Bucket:      "my-bucket",
+			S3Auth:      domain.S3AuthShared,
+			S3KeyEnv:    "MY_AWS_KEY",
+			S3SecretEnv: "MY_AWS_SEC",
+		},
+	}
+
+	_, err := p.Plan(state, cfg)
+	if err == nil {
+		t.Fatalf("expected error when secret bindings count != 2")
+	}
+
+	var opErr *domain.OpError
+	if !errors.As(err, &opErr) || opErr.Code != "secret_bindings_invalid" {
+		t.Errorf("expected error code secret_bindings_invalid, got: %v", err)
 	}
 }
 
@@ -567,7 +621,8 @@ func TestPlanner_Idempotent_AlreadyDesired(t *testing.T) {
 				Permissions: "0640",
 			},
 			SecretSource: domain.SecretSourceState{
-				Available: true,
+				Available:              true,
+				ExistingContentMatches: true,
 				Bindings: []domain.ResolvedSecretBinding{
 					{
 						SourceEnv:         "MY_KEY",
