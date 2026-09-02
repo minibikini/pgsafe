@@ -30,6 +30,7 @@ cleanup() {
     sudo rm -rf "$DUMMY_CLUSTER"
     sudo systemctl stop pgsafe-backup-full.timer pgsafe-backup-diff.timer pgsafe-backup-full.service pgsafe-backup-diff.service 2>/dev/null || true
     sudo rm -f /etc/systemd/system/pgsafe-backup-* /etc/postgresql/16/main/conf.d/99-pgsafe.conf /etc/pgbackrest/conf.d/pgsafe*
+    sudo rm -rf /var/lib/pgsafe
     sudo systemctl daemon-reload
 }
 trap cleanup EXIT
@@ -46,7 +47,7 @@ json_val() {
 echo "[Phase 1] Testing unconfigured state & peer-auth inspection as root..."
 sudo systemctl stop pgsafe-backup-full.timer pgsafe-backup-diff.timer pgsafe-backup-full.service pgsafe-backup-diff.service 2>/dev/null || true
 sudo rm -f /etc/systemd/system/pgsafe-backup-* /etc/pgbackrest.conf /etc/postgresql/16/main/conf.d/archive.conf /etc/postgresql/16/main/conf.d/99-pgsafe.conf /etc/pgbackrest/conf.d/pgsafe.conf /etc/pgbackrest/conf.d/pgsafe-secrets.conf
-sudo rm -rf /var/lib/pgbackrest
+sudo rm -rf /var/lib/pgbackrest /var/lib/pgsafe
 sudo systemctl daemon-reload
 sudo systemctl restart postgresql
 
@@ -631,6 +632,71 @@ fi
 
 echo "✓ Phase 7.3 passed: incremental backup created successfully (label=$p7_incr_label)."
 
+# -------------------------------------------------------------
+# Phase 8: pgsafe drill Live DR Simulation & Transition to SAFE
+# -------------------------------------------------------------
+echo "[Phase 8] Testing pgsafe drill disaster recovery simulation & transition to SAFE..."
+
+# 8.1 Run isolated drill
+set +e
+p8_drill_json=$(sudo "$PGSAFE_BIN" drill --json)
+p8_drill_exit=$?
+set -e
+
+if [[ $p8_drill_exit -ne 0 ]]; then
+    echo "FAILED [Phase 8.1]: expected drill exit 0 (SAFE), got $p8_drill_exit: $p8_drill_json"
+    exit 1
+fi
+
+p8_drill_status=$(json_val "$p8_drill_json" '.status')
+p8_drill_sysid=$(json_val "$p8_drill_json" '.verified_system_identifier')
+p8_drill_rto=$(json_val "$p8_drill_json" '.rto_seconds')
+p8_drill_rec_status=$(json_val "$p8_drill_json" '.recovery_status')
+
+if [[ "$p8_drill_status" != "success" ]]; then
+    echo "FAILED [Phase 8.1]: expected drill status 'success', got '$p8_drill_status'"
+    exit 1
+fi
+if [[ "$p8_drill_sysid" != "$p1_sysid" ]]; then
+    echo "FAILED [Phase 8.1]: restored system_identifier ($p8_drill_sysid) does not match primary ($p1_sysid)"
+    exit 1
+fi
+if [[ "$p8_drill_rto" -lt 1 ]]; then
+    echo "FAILED [Phase 8.1]: expected measured RTO >= 1s, got '$p8_drill_rto'"
+    exit 1
+fi
+if [[ "$p8_drill_rec_status" != "safe" ]]; then
+    echo "FAILED [Phase 8.1]: expected recovery_status 'safe', got '$p8_drill_rec_status'"
+    exit 1
+fi
+
+echo "✓ Phase 8.1 passed: recovery drill succeeded (verified_sysid=$p8_drill_sysid, rto=${p8_drill_rto}s, recovery=safe)."
+
+# 8.2 Verify doctor now returns exit 0 (SAFE) and passes drill_exists check
+set +e
+p8_doc_json=$(sudo "$PGSAFE_BIN" doctor --json)
+p8_doc_exit=$?
+set -e
+
+if [[ $p8_doc_exit -ne 0 ]]; then
+    echo "FAILED [Phase 8.2]: expected doctor exit 0 (SAFE), got $p8_doc_exit: $p8_doc_json"
+    exit 1
+fi
+
+p8_doc_status=$(json_val "$p8_doc_json" '.status')
+p8_drill_check_status=$(json_val "$p8_doc_json" '.checks[] | select(.id == "recovery.drill_exists") | .status')
+
+if [[ "$p8_doc_status" != "safe" ]]; then
+    echo "FAILED [Phase 8.2]: expected doctor status 'safe', got '$p8_doc_status'"
+    exit 1
+fi
+if [[ "$p8_drill_check_status" != "pass" ]]; then
+    echo "FAILED [Phase 8.2]: expected recovery.drill_exists check status 'pass', got '$p8_drill_check_status'"
+    exit 1
+fi
+
+echo "✓ Phase 8.2 passed: pgsafe doctor confirmed status=SAFE (exit 0) with verified recovery drill."
+
 echo "================================================================="
-echo "ALL E2E SCENARIOS (M1 DOCTOR, M2 PLAN, M3 APPLY, M4 BACKUP) PASSED!"
+echo "ALL E2E SCENARIOS (M1 DOCTOR, M2 PLAN, M3 APPLY, M4 BACKUP, M5 DRILL) PASSED!"
 echo "================================================================="
