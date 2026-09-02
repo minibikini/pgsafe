@@ -129,9 +129,10 @@ var planCmd = &cobra.Command{
 			GeneratedAt:     time.Now().UTC(),
 			TargetCluster:   changes.TargetCluster,
 			CurrentStatus:   report.Status,
-			RequiresRestart: changes.RequiresRestart,
-			RequiresReload:  changes.RequiresReload,
-			Operations:      changes.Operations,
+			RequiresRestart:       changes.RequiresRestart,
+			RequiresReload:        changes.RequiresReload,
+			Operations:            changes.Operations,
+			PostgresPostcondition: changes.PostgresPostcondition,
 		}
 
 		if planJSON {

@@ -3,7 +3,9 @@ package executor
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -39,31 +41,43 @@ type FileSnapshot struct {
 }
 
 func SnapshotFile(path string) (FileSnapshot, error) {
-	st, err := os.Stat(path)
+	// Open using O_RDONLY | O_CLOEXEC | O_NOFOLLOW to avoid TOCTOU and reject symlinks
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, syscall.ENOENT) {
 			return FileSnapshot{Exists: false, UID: -1, GID: -1}, nil
 		}
-		return FileSnapshot{}, fmt.Errorf("failed to stat file %s: %w", path, err)
+		if errors.Is(err, syscall.ELOOP) {
+			return FileSnapshot{}, fmt.Errorf("cannot snapshot %s: symlinks are not permitted for managed configuration files", path)
+		}
+		return FileSnapshot{}, fmt.Errorf("failed opening file %s for snapshot: %w", path, err)
 	}
 
-	content, err := os.ReadFile(path)
+	f := os.NewFile(uintptr(fd), path)
+	defer func() {
+		_ = f.Close()
+	}()
+
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return FileSnapshot{}, fmt.Errorf("failed to fstat %s: %w", path, err)
+	}
+
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return FileSnapshot{}, fmt.Errorf("cannot snapshot %s: not a regular file", path)
+	}
+
+	content, err := io.ReadAll(f)
 	if err != nil {
-		return FileSnapshot{}, fmt.Errorf("failed to read file %s: %w", path, err)
-	}
-
-	uid, gid := -1, -1
-	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
-		uid = int(sys.Uid)
-		gid = int(sys.Gid)
+		return FileSnapshot{}, fmt.Errorf("failed reading file %s from descriptor: %w", path, err)
 	}
 
 	return FileSnapshot{
 		Exists:  true,
 		Content: content,
-		Mode:    st.Mode(),
-		UID:     uid,
-		GID:     gid,
+		Mode:    os.FileMode(st.Mode),
+		UID:     int(st.Uid),
+		GID:     int(st.Gid),
 	}, nil
 }
 

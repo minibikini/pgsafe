@@ -406,6 +406,8 @@ func TestExecuteOperation_PostgresConfigWrite_RollbackFailure_ReturnsFatalError(
 			ExpectedHash: HashString(initialContent),
 			Settings: []domain.PostgresSettingOperation{
 				{Name: "wal_level", After: "replica"},
+				{Name: "archive_mode", After: "on"},
+				{Name: "archive_command", After: "test"},
 			},
 		},
 	}
@@ -420,5 +422,26 @@ func TestExecuteOperation_PostgresConfigWrite_RollbackFailure_ReturnsFatalError(
 	}
 	if !strings.Contains(appErr.Message, "simulated I/O disk failure") {
 		t.Errorf("expected rollback error details in message, got: %s", appErr.Message)
+	}
+}
+
+func TestSnapshotFile_SymlinkRejected(t *testing.T) {
+	tempDir := t.TempDir()
+	realFile := filepath.Join(tempDir, "real.conf")
+	if err := os.WriteFile(realFile, []byte("wal_level = 'replica'\n"), 0640); err != nil {
+		t.Fatalf("failed setup: %v", err)
+	}
+
+	linkFile := filepath.Join(tempDir, "symlink.conf")
+	if err := os.Symlink(realFile, linkFile); err != nil {
+		t.Fatalf("failed creating symlink: %v", err)
+	}
+
+	_, err := SnapshotFile(linkFile)
+	if err == nil {
+		t.Fatalf("expected error when snapshotting symlink")
+	}
+	if !strings.Contains(err.Error(), "symlinks are not permitted") {
+		t.Errorf("expected error about symlinks not permitted, got: %v", err)
 	}
 }

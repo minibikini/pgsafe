@@ -223,17 +223,24 @@ func (e *Executor) Execute(ctx context.Context, doc domain.PlanDocument, opts Ex
 	report.RecoveryStatus = recReport.Status
 
 	// Verify exact 3 settings and their sourcefile ownership in 99-pgsafe.conf
-	expectedPgConfPath := fmt.Sprintf("/etc/postgresql/%d/%s/conf.d/99-pgsafe.conf", doc.TargetCluster.MajorVersion, doc.TargetCluster.ClusterName)
+	var expectedPgConfPath string
+	expectedValues := make(map[string]string)
 
-	expectedValues := map[string]string{
-		"wal_level":       "replica",
-		"archive_mode":    "on",
-		"archive_command": fmt.Sprintf("pgbackrest --stanza=%s archive-push %%p", doc.TargetCluster.ClusterName),
-	}
-	for _, op := range doc.Operations {
-		if op.Kind == domain.OpPostgresConfigWrite && op.PostgresConfig != nil {
-			for _, s := range op.PostgresConfig.Settings {
-				expectedValues[s.Name] = strings.Trim(strings.TrimSpace(s.After), "'\"")
+	if doc.PostgresPostcondition != nil {
+		expectedPgConfPath = doc.PostgresPostcondition.ConfigPath
+		for _, s := range doc.PostgresPostcondition.Settings {
+			expectedValues[s.Name] = strings.Trim(strings.TrimSpace(s.Value), "'\"")
+		}
+	} else {
+		expectedPgConfPath = fmt.Sprintf("/etc/postgresql/%d/%s/conf.d/99-pgsafe.conf", doc.TargetCluster.MajorVersion, doc.TargetCluster.ClusterName)
+		expectedValues["wal_level"] = "replica"
+		expectedValues["archive_mode"] = "on"
+		expectedValues["archive_command"] = fmt.Sprintf("pgbackrest --stanza=%s archive-push %%p", doc.TargetCluster.ClusterName)
+		for _, op := range doc.Operations {
+			if op.Kind == domain.OpPostgresConfigWrite && op.PostgresConfig != nil {
+				for _, s := range op.PostgresConfig.Settings {
+					expectedValues[s.Name] = strings.Trim(strings.TrimSpace(s.After), "'\"")
+				}
 			}
 		}
 	}
@@ -260,40 +267,17 @@ func (e *Executor) Execute(ctx context.Context, doc domain.PlanDocument, opts Ex
 			return report, report.Error
 		}
 
-		// Exact effective value verification
+		// Exact effective value verification (no relaxation to logical or always)
 		expVal := expectedValues[name]
 		actualVal := strings.Trim(strings.TrimSpace(src.Value), "'\"")
-		switch name {
-		case "wal_level":
-			if actualVal != "replica" && actualVal != "logical" {
-				report.Status = ApplyStatusPartial
-				report.ConfigurationStatus = "diverged"
-				report.Error = &ApplyError{
-					Code:    "postgres_setting_value_mismatch",
-					Message: fmt.Sprintf("effective setting wal_level is %q, expected replica or logical", actualVal),
-				}
-				return report, report.Error
+		if actualVal != expVal {
+			report.Status = ApplyStatusPartial
+			report.ConfigurationStatus = "diverged"
+			report.Error = &ApplyError{
+				Code:    "postgres_setting_value_mismatch",
+				Message: fmt.Sprintf("effective setting %s is %q, expected %q", name, actualVal, expVal),
 			}
-		case "archive_mode":
-			if actualVal != "on" && actualVal != "always" {
-				report.Status = ApplyStatusPartial
-				report.ConfigurationStatus = "diverged"
-				report.Error = &ApplyError{
-					Code:    "postgres_setting_value_mismatch",
-					Message: fmt.Sprintf("effective setting archive_mode is %q, expected on or always", actualVal),
-				}
-				return report, report.Error
-			}
-		case "archive_command":
-			if actualVal != expVal {
-				report.Status = ApplyStatusPartial
-				report.ConfigurationStatus = "diverged"
-				report.Error = &ApplyError{
-					Code:    "postgres_setting_value_mismatch",
-					Message: fmt.Sprintf("effective setting archive_command is %q, expected %q", actualVal, expVal),
-				}
-				return report, report.Error
-			}
+			return report, report.Error
 		}
 	}
 
@@ -557,7 +541,7 @@ func sortOperationsCanonical(ops []domain.Operation) []domain.Operation {
 func (e *Executor) fetchFileSettings(ctx context.Context, target domain.ClusterIdentifier) ([]postgres.FileSettingEntry, error) {
 	// If custom Connector provided (e.g. unit tests with mock connector):
 	if e.Connector != nil {
-		connStr := fmt.Sprintf("host=%s port=%d user=%s dbname=postgres sslmode=disable", target.SocketDirectory, target.Port, target.ClusterUser)
+		connStr := fmt.Sprintf("host=%s port=%d user=postgres dbname=postgres sslmode=disable", target.SocketDirectory, target.Port)
 		connCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		conn, err := e.Connector(connCtx, connStr)
@@ -585,17 +569,13 @@ func (e *Executor) fetchFileSettings(ctx context.Context, target domain.ClusterI
 		}
 	}
 
-	// If running as root on Linux with runner available, run privilege-separated helper
+	// If running as root on Linux with runner available, run privilege-separated helper strictly as user postgres
 	if os.Geteuid() == 0 && e.Runner != nil && target.SocketDirectory != "" && target.Port > 0 {
-		clusterUser := target.ClusterUser
-		if clusterUser == "" {
-			clusterUser = "postgres"
-		}
 		selfExe, err := os.Executable()
 		if err != nil {
 			return nil, fmt.Errorf("failed getting executable path: %w", err)
 		}
-		res, err := e.Runner.Run(ctx, "runuser", "-u", clusterUser, "--", selfExe, "__validate-file-settings", "--socket", target.SocketDirectory, "--port", strconv.Itoa(target.Port))
+		res, err := e.Runner.Run(ctx, "runuser", "-u", "postgres", "--", selfExe, "__validate-file-settings", "--socket", target.SocketDirectory, "--port", strconv.Itoa(target.Port))
 		if err != nil || res.ExitCode != 0 {
 			errMsg := string(res.Stderr)
 			if errMsg == "" {
@@ -616,6 +596,13 @@ func (e *Executor) fetchFileSettings(ctx context.Context, target domain.ClusterI
 
 func (e *Executor) verifyFileSettingsPreRestart(ctx context.Context, target domain.ClusterIdentifier, cfg *domain.PostgresConfigOperation) *ApplyError {
 	expectedPath := cfg.Path
+	if len(cfg.Settings) != 3 {
+		return &ApplyError{
+			Code:    "postgres_config_validation_failed",
+			Message: fmt.Sprintf("managed config must define exactly 3 settings, got %d", len(cfg.Settings)),
+		}
+	}
+
 	entries, err := e.fetchFileSettings(ctx, target)
 	if err != nil {
 		return &ApplyError{
@@ -634,11 +621,14 @@ func (e *Executor) verifyFileSettingsPreRestart(ctx context.Context, target doma
 		}
 	}
 
-	// 2. Track latest entry per managed setting by seqno
+	// 2. Track latest entry per managed setting by max seqno
 	latestPerParam := make(map[string]postgres.FileSettingEntry)
 	for _, entry := range entries {
 		if entry.Name == "wal_level" || entry.Name == "archive_mode" || entry.Name == "archive_command" {
-			latestPerParam[entry.Name] = entry
+			prev, ok := latestPerParam[entry.Name]
+			if !ok || entry.SeqNo > prev.SeqNo {
+				latestPerParam[entry.Name] = entry
+			}
 		}
 	}
 
@@ -663,13 +653,19 @@ func (e *Executor) verifyFileSettingsPreRestart(ctx context.Context, target doma
 			}
 		}
 
-		if expVal, hasExp := expectedValues[name]; hasExp {
-			parsedVal := strings.Trim(strings.TrimSpace(entry.Setting), "'\"")
-			if parsedVal != expVal {
-				return &ApplyError{
-					Code:    "postgres_setting_value_mismatch",
-					Message: fmt.Sprintf("setting %s has parsed value %q in pg_file_settings, expected %q", name, parsedVal, expVal),
-				}
+		expVal, hasExp := expectedValues[name]
+		if !hasExp {
+			return &ApplyError{
+				Code:    "postgres_config_validation_failed",
+				Message: fmt.Sprintf("missing expected value definition for setting %s", name),
+			}
+		}
+
+		parsedVal := strings.Trim(strings.TrimSpace(entry.Setting), "'\"")
+		if parsedVal != expVal {
+			return &ApplyError{
+				Code:    "postgres_setting_value_mismatch",
+				Message: fmt.Sprintf("setting %s has parsed value %q in pg_file_settings, expected %q", name, parsedVal, expVal),
 			}
 		}
 	}

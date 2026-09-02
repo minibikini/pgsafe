@@ -46,6 +46,12 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 			Message: "plan target_cluster must have cluster_name and service_unit",
 		}
 	}
+	if doc.TargetCluster.ClusterUser != "" && doc.TargetCluster.ClusterUser != "postgres" {
+		return &ApplyError{
+			Code:    "plan_target_invalid",
+			Message: fmt.Sprintf("target_cluster cluster_user %q is not supported (must be 'postgres')", doc.TargetCluster.ClusterUser),
+		}
+	}
 
 	expectedPgConfPath := fmt.Sprintf("/etc/postgresql/%d/%s/conf.d/99-pgsafe.conf", doc.TargetCluster.MajorVersion, doc.TargetCluster.ClusterName)
 
@@ -131,10 +137,18 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 			if op.PostgresConfig.Owner != "root" || op.PostgresConfig.Group != "postgres" || op.PostgresConfig.Permissions != "0640" {
 				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: invalid postgres config metadata %s:%s %s", op.ID, op.PostgresConfig.Owner, op.PostgresConfig.Group, op.PostgresConfig.Permissions)}
 			}
+			if len(op.PostgresConfig.Settings) != 3 {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: expected exactly 3 postgres settings, got %d", op.ID, len(op.PostgresConfig.Settings))}
+			}
+			seenSettings := make(map[string]bool)
 			for _, s := range op.PostgresConfig.Settings {
 				if !allowedPgSettings[s.Name] {
 					return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: postgres setting %q is not permitted", op.ID, s.Name)}
 				}
+				if seenSettings[s.Name] {
+					return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: duplicate postgres setting %q", op.ID, s.Name)}
+				}
+				seenSettings[s.Name] = true
 			}
 
 		case domain.OpStanzaCreate:
@@ -166,6 +180,38 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 				Code:    "plan_operation_unsupported",
 				Message: fmt.Sprintf("op %s: unsupported operation kind %q", op.ID, op.Kind),
 			}
+		}
+	}
+
+	if doc.PostgresPostcondition != nil {
+		cleanPostPath := filepath.Clean(doc.PostgresPostcondition.ConfigPath)
+		if cleanPostPath != expectedPgConfPath {
+			return &ApplyError{
+				Code:    "plan_security_violation",
+				Message: fmt.Sprintf("postcondition config path %q does not match expected %q", doc.PostgresPostcondition.ConfigPath, expectedPgConfPath),
+			}
+		}
+		if len(doc.PostgresPostcondition.Settings) != 3 {
+			return &ApplyError{
+				Code:    "plan_security_violation",
+				Message: fmt.Sprintf("expected exactly 3 postcondition settings, got %d", len(doc.PostgresPostcondition.Settings)),
+			}
+		}
+		seenPost := make(map[string]bool)
+		for _, s := range doc.PostgresPostcondition.Settings {
+			if !allowedPgSettings[s.Name] {
+				return &ApplyError{
+					Code:    "plan_security_violation",
+					Message: fmt.Sprintf("postcondition setting %q is not permitted", s.Name),
+				}
+			}
+			if seenPost[s.Name] {
+				return &ApplyError{
+					Code:    "plan_security_violation",
+					Message: fmt.Sprintf("duplicate postcondition setting %q", s.Name),
+				}
+			}
+			seenPost[s.Name] = true
 		}
 	}
 

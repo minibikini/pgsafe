@@ -265,10 +265,11 @@ type PlanningState struct {
 }
 
 type PlannedChanges struct {
-	TargetCluster   ClusterIdentifier `json:"target_cluster"`
-	RequiresRestart bool              `json:"requires_restart"`
-	RequiresReload  bool              `json:"requires_reload"`
-	Operations      []Operation       `json:"operations"`
+	TargetCluster         ClusterIdentifier      `json:"target_cluster"`
+	RequiresRestart       bool                   `json:"requires_restart"`
+	RequiresReload        bool                   `json:"requires_reload"`
+	Operations            []Operation            `json:"operations"`
+	PostgresPostcondition *PostgresPostcondition `json:"postgres_postcondition,omitempty"`
 }
 
 type ClusterIdentifier struct {
@@ -281,13 +282,24 @@ type ClusterIdentifier struct {
 	ClusterUser      string `json:"cluster_user"`
 }
 
+type ExpectedSetting struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+type PostgresPostcondition struct {
+	ConfigPath string            `json:"config_path"`
+	Settings   []ExpectedSetting `json:"settings"`
+}
+
 type PlanDocument struct {
-	SchemaVersion   int               `json:"schema_version"`
-	ToolVersion     string            `json:"tool_version"`
-	GeneratedAt     time.Time         `json:"generated_at"`
-	TargetCluster   ClusterIdentifier `json:"target_cluster"`
-	CurrentStatus   RecoveryStatus    `json:"current_status"`
-	RequiresRestart bool              `json:"requires_restart"`
-	RequiresReload  bool              `json:"requires_reload"`
-	Operations      []Operation       `json:"operations"`
+	SchemaVersion         int                    `json:"schema_version"`
+	ToolVersion           string                 `json:"tool_version"`
+	GeneratedAt           time.Time              `json:"generated_at"`
+	TargetCluster         ClusterIdentifier      `json:"target_cluster"`
+	CurrentStatus         RecoveryStatus         `json:"current_status"`
+	RequiresRestart       bool                   `json:"requires_restart"`
+	RequiresReload        bool                   `json:"requires_reload"`
+	Operations            []Operation            `json:"operations"`
+	PostgresPostcondition *PostgresPostcondition `json:"postgres_postcondition,omitempty"`
 }

@@ -49,6 +49,7 @@ func TestValidator_ForgedPlan_RejectsDangerousPaths(t *testing.T) {
 			ClusterName:      "main",
 			ServiceUnit:      "postgresql@16-main.service",
 			SystemIdentifier: "1234567890",
+			ClusterUser:      "postgres",
 		},
 		Operations: []domain.Operation{
 			{
@@ -84,6 +85,7 @@ func TestValidator_ForgedPlan_RejectsDangerousUnits(t *testing.T) {
 			ClusterName:      "main",
 			ServiceUnit:      "postgresql@16-main.service",
 			SystemIdentifier: "1234567890",
+			ClusterUser:      "postgres",
 		},
 		Operations: []domain.Operation{
 			{
@@ -135,6 +137,7 @@ func TestExecutor_TargetIdentityMismatch_BlocksApply(t *testing.T) {
 			ClusterName:      "main",
 			ServiceUnit:      "postgresql@16-main.service",
 			SystemIdentifier: "EXPECTED_SYSTEM_ID",
+			ClusterUser:      "postgres",
 		},
 		Operations: []domain.Operation{
 			{
@@ -197,6 +200,7 @@ func TestExecutor_DryRun_NoMutations(t *testing.T) {
 			ClusterName:      "main",
 			ServiceUnit:      "postgresql@16-main.service",
 			SystemIdentifier: "1234567890",
+			ClusterUser:      "postgres",
 		},
 		Operations: []domain.Operation{
 			{

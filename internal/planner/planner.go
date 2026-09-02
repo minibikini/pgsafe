@@ -566,6 +566,14 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 	}
 
 	changes.Operations = ops
+	changes.PostgresPostcondition = &domain.PostgresPostcondition{
+		ConfigPath: expectedPgConfPath,
+		Settings: []domain.ExpectedSetting{
+			{Name: "wal_level", Value: "replica"},
+			{Name: "archive_mode", Value: "on"},
+			{Name: "archive_command", Value: expectedArchiveCmd},
+		},
+	}
 	return changes, nil
 }
 
