@@ -13,6 +13,7 @@ import (
 	"github.com/minibikini/pgsafe/internal/domain"
 	"github.com/minibikini/pgsafe/internal/exec"
 	"github.com/minibikini/pgsafe/internal/health"
+	"github.com/minibikini/pgsafe/internal/planner"
 	"github.com/minibikini/pgsafe/internal/postgres"
 )
 
@@ -155,7 +156,7 @@ func (e *Executor) Execute(ctx context.Context, doc domain.PlanDocument, opts Ex
 		// Mutation begins
 		report.MutationStarted = true
 
-		opErr := e.executeOperation(ctx, op, doc.TargetCluster, envGetter)
+		opErr := e.executeOperation(ctx, op, doc.TargetCluster, doc.PostgresPostcondition, envGetter)
 		if opErr != nil {
 			report.Status = ApplyStatusPartial
 			report.ConfigurationStatus = "diverged"
@@ -223,26 +224,10 @@ func (e *Executor) Execute(ctx context.Context, doc domain.PlanDocument, opts Ex
 	report.RecoveryStatus = recReport.Status
 
 	// Verify exact 3 settings and their sourcefile ownership in 99-pgsafe.conf
-	var expectedPgConfPath string
+	expectedPgConfPath := doc.PostgresPostcondition.ConfigPath
 	expectedValues := make(map[string]string)
-
-	if doc.PostgresPostcondition != nil {
-		expectedPgConfPath = doc.PostgresPostcondition.ConfigPath
-		for _, s := range doc.PostgresPostcondition.Settings {
-			expectedValues[s.Name] = strings.Trim(strings.TrimSpace(s.Value), "'\"")
-		}
-	} else {
-		expectedPgConfPath = fmt.Sprintf("/etc/postgresql/%d/%s/conf.d/99-pgsafe.conf", doc.TargetCluster.MajorVersion, doc.TargetCluster.ClusterName)
-		expectedValues["wal_level"] = "replica"
-		expectedValues["archive_mode"] = "on"
-		expectedValues["archive_command"] = fmt.Sprintf("pgbackrest --stanza=%s archive-push %%p", doc.TargetCluster.ClusterName)
-		for _, op := range doc.Operations {
-			if op.Kind == domain.OpPostgresConfigWrite && op.PostgresConfig != nil {
-				for _, s := range op.PostgresConfig.Settings {
-					expectedValues[s.Name] = strings.Trim(strings.TrimSpace(s.After), "'\"")
-				}
-			}
-		}
+	for _, s := range doc.PostgresPostcondition.Settings {
+		expectedValues[s.Name] = strings.Trim(strings.TrimSpace(s.Value), "'\"")
 	}
 
 	for _, name := range []string{"wal_level", "archive_mode", "archive_command"} {
@@ -350,7 +335,7 @@ func (e *Executor) evaluatePrecondition(op domain.Operation) (PreconditionState,
 	}
 }
 
-func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, target domain.ClusterIdentifier, envGetter func(string) string) *ApplyError {
+func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, target domain.ClusterIdentifier, postcond *domain.PostgresPostcondition, envGetter func(string) string) *ApplyError {
 	switch op.Kind {
 	case domain.OpPackageInstall:
 		res, err := e.Runner.Run(ctx, "apt-get", "install", "-y", "--no-install-recommends", op.Package.Name)
@@ -383,7 +368,14 @@ func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, ta
 			}
 		}
 
-		if err := AtomicWriteFile(targetPath, op.PostgresConfig.Content, 0640, op.PostgresConfig.Owner, op.PostgresConfig.Group); err != nil {
+		// Security: Executor generates canonical bytes, not arbitrary untrusted JSON content
+		stanza := "main"
+		if postcond != nil && postcond.Stanza != "" {
+			stanza = postcond.Stanza
+		}
+		canonicalContent := planner.GeneratePostgresConf(stanza)
+
+		if err := AtomicWriteFile(targetPath, canonicalContent, 0640, op.PostgresConfig.Owner, op.PostgresConfig.Group); err != nil {
 			return &ApplyError{
 				Code:    "postgres_config_write_failed",
 				Message: fmt.Sprintf("failed writing postgres config %s", targetPath),

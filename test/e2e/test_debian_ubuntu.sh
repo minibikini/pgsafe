@@ -379,6 +379,42 @@ echo "✓ Phase 5 passed: deterministic cluster targeting verified, secret sourc
 # -------------------------------------------------------------
 echo "[Phase 6] Testing pgsafe apply execution, stale plan guards, and configuration convergence..."
 
+# 6.0 Plan without postcondition -> rejected with plan_invalid
+sudo bash -c "cat <<EOF > /tmp/no_postcond_plan.json
+{
+  \"schema_version\": 1,
+  \"tool_version\": \"0.1.0\",
+  \"generated_at\": \"2026-08-30T05:00:00Z\",
+  \"target_cluster\": {
+    \"major_version\": 16,
+    \"cluster_name\": \"main\",
+    \"service_unit\": \"postgresql@16-main.service\",
+    \"system_identifier\": \"$p1_sysid\",
+    \"cluster_user\": \"postgres\"
+  },
+  \"current_status\": \"unsafe\",
+  \"operations\": []
+}
+EOF
+"
+
+set +e
+p6_nopost_json=$(sudo "$PGSAFE_BIN" apply --plan /tmp/no_postcond_plan.json --json 2>/dev/null)
+p6_nopost_exit=$?
+set -e
+
+if [[ $p6_nopost_exit -ne 2 ]]; then
+    echo "FAILED [Phase 6.0]: expected exit 2 on missing postcondition, got $p6_nopost_exit"
+    exit 1
+fi
+p6_nopost_code=$(json_val "$p6_nopost_json" '.error.code')
+if [[ "$p6_nopost_code" != "plan_invalid" ]]; then
+    echo "FAILED [Phase 6.0]: expected error code 'plan_invalid', got '$p6_nopost_code'"
+    exit 1
+fi
+sudo rm -f /tmp/no_postcond_plan.json
+echo "✓ Phase 6.0 passed: plan without postcondition rejected with 'plan_invalid'."
+
 # 6.1 Forged / Malicious Plan Document Rejection (Untrusted Input Protection)
 sudo bash -c "cat <<EOF > /tmp/evil_plan.json
 {
@@ -389,9 +425,19 @@ sudo bash -c "cat <<EOF > /tmp/evil_plan.json
     \"major_version\": 16,
     \"cluster_name\": \"main\",
     \"service_unit\": \"postgresql@16-main.service\",
-    \"system_identifier\": \"$p1_sysid\"
+    \"system_identifier\": \"$p1_sysid\",
+    \"cluster_user\": \"postgres\"
   },
   \"current_status\": \"unsafe\",
+  \"postgres_postcondition\": {
+    \"config_path\": \"/etc/postgresql/16/main/conf.d/99-pgsafe.conf\",
+    \"stanza\": \"main\",
+    \"settings\": [
+      {\"name\": \"wal_level\", \"value\": \"replica\"},
+      {\"name\": \"archive_mode\", \"value\": \"on\"},
+      {\"name\": \"archive_command\", \"value\": \"pgbackrest --stanza=main archive-push %p\"}
+    ]
+  },
   \"operations\": [
     {
       \"id\": \"evil_op\",
@@ -439,9 +485,19 @@ sudo bash -c "cat <<EOF > /tmp/stale_target_plan.json
     \"major_version\": 16,
     \"cluster_name\": \"main\",
     \"service_unit\": \"postgresql@16-main.service\",
-    \"system_identifier\": \"9999999999999999999\"
+    \"system_identifier\": \"9999999999999999999\",
+    \"cluster_user\": \"postgres\"
   },
   \"current_status\": \"unsafe\",
+  \"postgres_postcondition\": {
+    \"config_path\": \"/etc/postgresql/16/main/conf.d/99-pgsafe.conf\",
+    \"stanza\": \"main\",
+    \"settings\": [
+      {\"name\": \"wal_level\", \"value\": \"replica\"},
+      {\"name\": \"archive_mode\", \"value\": \"on\"},
+      {\"name\": \"archive_command\", \"value\": \"pgbackrest --stanza=main archive-push %p\"}
+    ]
+  },
   \"operations\": []
 }
 EOF

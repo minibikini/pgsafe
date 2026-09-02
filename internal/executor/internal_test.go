@@ -91,6 +91,18 @@ func (m *internalMockRows) Scan(dest ...any) error {
 	return nil
 }
 
+func testPostcond(path string) *domain.PostgresPostcondition {
+	return &domain.PostgresPostcondition{
+		ConfigPath: path,
+		Stanza:     "main",
+		Settings: []domain.ExpectedSetting{
+			{Name: "wal_level", Value: "replica"},
+			{Name: "archive_mode", Value: "on"},
+			{Name: "archive_command", Value: "test"},
+		},
+	}
+}
+
 func TestExecuteOperation_PostgresConfigWrite_SyntaxError_RollsBack(t *testing.T) {
 	tempDir := t.TempDir()
 	confPath := filepath.Join(tempDir, "99-pgsafe.conf")
@@ -150,7 +162,7 @@ func TestExecuteOperation_PostgresConfigWrite_SyntaxError_RollsBack(t *testing.T
 		},
 	}
 
-	appErr := execEngine.executeOperation(context.Background(), op, target, os.Getenv)
+	appErr := execEngine.executeOperation(context.Background(), op, target, testPostcond(confPath), os.Getenv)
 	if appErr == nil {
 		t.Fatalf("expected error on syntax error in pg_file_settings")
 	}
@@ -217,7 +229,7 @@ func TestExecuteOperation_PostgresConfigWrite_Shadowed_RollsBack(t *testing.T) {
 		},
 	}
 
-	appErr := execEngine.executeOperation(context.Background(), op, target, os.Getenv)
+	appErr := execEngine.executeOperation(context.Background(), op, target, testPostcond(confPath), os.Getenv)
 	if appErr == nil {
 		t.Fatalf("expected error on shadowed setting in pg_file_settings")
 	}
@@ -281,7 +293,7 @@ func TestExecuteOperation_PostgresConfigWrite_ValueMismatch_RollsBack(t *testing
 		},
 	}
 
-	appErr := execEngine.executeOperation(context.Background(), op, target, os.Getenv)
+	appErr := execEngine.executeOperation(context.Background(), op, target, testPostcond(confPath), os.Getenv)
 	if appErr == nil {
 		t.Fatalf("expected error on value mismatch in pg_file_settings")
 	}
@@ -330,7 +342,7 @@ func TestExecuteOperation_PostgresConfigWrite_SnapshotFailure_AbortsWithoutMutat
 		},
 	}
 
-	appErr := execEngine.executeOperation(context.Background(), op, target, os.Getenv)
+	appErr := execEngine.executeOperation(context.Background(), op, target, testPostcond(dirAsPath), os.Getenv)
 	if appErr == nil {
 		t.Fatalf("expected error on snapshot failure")
 	}
@@ -412,7 +424,7 @@ func TestExecuteOperation_PostgresConfigWrite_RollbackFailure_ReturnsFatalError(
 		},
 	}
 
-	appErr := execEngine.executeOperation(context.Background(), op, target, os.Getenv)
+	appErr := execEngine.executeOperation(context.Background(), op, target, testPostcond(confPath), os.Getenv)
 	if appErr == nil {
 		t.Fatalf("expected error on rollback failure")
 	}

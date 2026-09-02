@@ -6,6 +6,7 @@ import (
 	"io"
 
 	"github.com/minibikini/pgsafe/internal/domain"
+	"github.com/minibikini/pgsafe/internal/executor"
 )
 
 func RenderJSON(w io.Writer, report domain.Report) error {
@@ -20,10 +21,15 @@ func RenderErrorJSON(w io.Writer, err error) error {
 	detail := ""
 
 	var opErr *domain.OpError
+	var appErr *executor.ApplyError
 	if errors.As(err, &opErr) {
 		code = opErr.Code
 		msg = opErr.Message
 		detail = opErr.Detail
+	} else if errors.As(err, &appErr) {
+		code = appErr.Code
+		msg = appErr.Message
+		detail = appErr.Detail
 	} else if err != nil {
 		msg = err.Error()
 	}

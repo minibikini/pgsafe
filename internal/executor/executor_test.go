@@ -41,6 +41,18 @@ func (f *fakeDiscoverer) DiscoverPlanningState(ctx context.Context, managedConfP
 	return domain.PlanningState{Recovery: f.facts}, f.err
 }
 
+func defaultTestPostcondition() *domain.PostgresPostcondition {
+	return &domain.PostgresPostcondition{
+		ConfigPath: "/etc/postgresql/16/main/conf.d/99-pgsafe.conf",
+		Stanza:     "main",
+		Settings: []domain.ExpectedSetting{
+			{Name: "wal_level", Value: "replica"},
+			{Name: "archive_mode", Value: "on"},
+			{Name: "archive_command", Value: "pgbackrest --stanza=main archive-push %p"},
+		},
+	}
+}
+
 func TestValidator_ForgedPlan_RejectsDangerousPaths(t *testing.T) {
 	doc := domain.PlanDocument{
 		SchemaVersion: 1,
@@ -51,6 +63,7 @@ func TestValidator_ForgedPlan_RejectsDangerousPaths(t *testing.T) {
 			SystemIdentifier: "1234567890",
 			ClusterUser:      "postgres",
 		},
+		PostgresPostcondition: defaultTestPostcondition(),
 		Operations: []domain.Operation{
 			{
 				ID:   "evil_write",
@@ -87,6 +100,7 @@ func TestValidator_ForgedPlan_RejectsDangerousUnits(t *testing.T) {
 			SystemIdentifier: "1234567890",
 			ClusterUser:      "postgres",
 		},
+		PostgresPostcondition: defaultTestPostcondition(),
 		Operations: []domain.Operation{
 			{
 				ID:   "evil_service",
@@ -139,6 +153,7 @@ func TestExecutor_TargetIdentityMismatch_BlocksApply(t *testing.T) {
 			SystemIdentifier: "EXPECTED_SYSTEM_ID",
 			ClusterUser:      "postgres",
 		},
+		PostgresPostcondition: defaultTestPostcondition(),
 		Operations: []domain.Operation{
 			{
 				ID:       "install_pkg",
@@ -202,6 +217,7 @@ func TestExecutor_DryRun_NoMutations(t *testing.T) {
 			SystemIdentifier: "1234567890",
 			ClusterUser:      "postgres",
 		},
+		PostgresPostcondition: defaultTestPostcondition(),
 		Operations: []domain.Operation{
 			{
 				ID:       "install_pkg",
@@ -392,8 +408,9 @@ func TestExecutor_PostApplyVerification_Shadowed_FailsWithPartialStatus(t *testi
 	}
 
 	doc := domain.PlanDocument{
-		SchemaVersion: 1,
-		TargetCluster: target,
+		SchemaVersion:         1,
+		TargetCluster:         target,
+		PostgresPostcondition: defaultTestPostcondition(),
 		Operations: []domain.Operation{
 			{
 				ID:       "install_pgbackrest",

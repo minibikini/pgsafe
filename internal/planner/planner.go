@@ -568,10 +568,11 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 	changes.Operations = ops
 	changes.PostgresPostcondition = &domain.PostgresPostcondition{
 		ConfigPath: expectedPgConfPath,
+		Stanza:     cfg.Stanza,
 		Settings: []domain.ExpectedSetting{
 			{Name: "wal_level", Value: "replica"},
 			{Name: "archive_mode", Value: "on"},
-			{Name: "archive_command", Value: expectedArchiveCmd},
+			{Name: "archive_command", Value: GenerateArchiveCommand(cfg.Stanza)},
 		},
 	}
 	return changes, nil
@@ -590,15 +591,19 @@ func checkUnitInspection(sysd domain.SystemdState) error {
 	return nil
 }
 
-func GeneratePostgresConf(stanza string) string {
+func GenerateArchiveCommand(stanza string) string {
 	if stanza == "" {
 		stanza = "main"
 	}
+	return fmt.Sprintf("pgbackrest --stanza=%s archive-push %%p", stanza)
+}
+
+func GeneratePostgresConf(stanza string) string {
 	return fmt.Sprintf(`# Managed by pgsafe. Do not edit.
 wal_level = 'replica'
 archive_mode = 'on'
-archive_command = 'pgbackrest --stanza=%s archive-push %%p'
-`, stanza)
+archive_command = '%s'
+`, GenerateArchiveCommand(stanza))
 }
 
 func GeneratePgBackRestConf(cfg domain.DesiredConfig, pg domain.PostgresFacts) string {

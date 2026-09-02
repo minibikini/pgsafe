@@ -289,6 +289,7 @@ type ExpectedSetting struct {
 
 type PostgresPostcondition struct {
 	ConfigPath string            `json:"config_path"`
+	Stanza     string            `json:"stanza"`
 	Settings   []ExpectedSetting `json:"settings"`
 }
 
@@ -301,5 +302,5 @@ type PlanDocument struct {
 	RequiresRestart       bool                   `json:"requires_restart"`
 	RequiresReload        bool                   `json:"requires_reload"`
 	Operations            []Operation            `json:"operations"`
-	PostgresPostcondition *PostgresPostcondition `json:"postgres_postcondition,omitempty"`
+	PostgresPostcondition *PostgresPostcondition `json:"postgres_postcondition"`
 }

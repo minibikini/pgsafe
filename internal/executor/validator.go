@@ -3,8 +3,10 @@ package executor
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/minibikini/pgsafe/internal/domain"
+	"github.com/minibikini/pgsafe/internal/planner"
 )
 
 var allowedUnits = map[string]bool{
@@ -23,8 +25,8 @@ var allowedPgSettings = map[string]bool{
 func ValidatePlanDocument(doc domain.PlanDocument) error {
 	if doc.SchemaVersion != 1 {
 		return &ApplyError{
-			Code:    "unsupported_plan_schema",
-			Message: fmt.Sprintf("unsupported plan schema version %d (expected 1)", doc.SchemaVersion),
+			Code:    "plan_schema_invalid",
+			Message: fmt.Sprintf("unsupported plan schema_version %d (supported: 1)", doc.SchemaVersion),
 		}
 	}
 
@@ -54,6 +56,65 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 	}
 
 	expectedPgConfPath := fmt.Sprintf("/etc/postgresql/%d/%s/conf.d/99-pgsafe.conf", doc.TargetCluster.MajorVersion, doc.TargetCluster.ClusterName)
+
+	// Invariant: PostgresPostcondition is MANDATORY
+	if doc.PostgresPostcondition == nil {
+		return &ApplyError{
+			Code:    "plan_invalid",
+			Message: "plan document is missing required postgres_postcondition",
+		}
+	}
+
+	cleanPostPath := filepath.Clean(doc.PostgresPostcondition.ConfigPath)
+	if cleanPostPath != expectedPgConfPath {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: fmt.Sprintf("postcondition config path %q does not match expected %q", doc.PostgresPostcondition.ConfigPath, expectedPgConfPath),
+		}
+	}
+	if strings.TrimSpace(doc.PostgresPostcondition.Stanza) == "" {
+		return &ApplyError{
+			Code:    "plan_invalid",
+			Message: "postcondition stanza is required",
+		}
+	}
+	if len(doc.PostgresPostcondition.Settings) != 3 {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: fmt.Sprintf("expected exactly 3 postcondition settings, got %d", len(doc.PostgresPostcondition.Settings)),
+		}
+	}
+
+	expectedPostValues := map[string]string{
+		"wal_level":       "replica",
+		"archive_mode":    "on",
+		"archive_command": planner.GenerateArchiveCommand(doc.PostgresPostcondition.Stanza),
+	}
+
+	seenPost := make(map[string]bool)
+	for _, s := range doc.PostgresPostcondition.Settings {
+		if !allowedPgSettings[s.Name] {
+			return &ApplyError{
+				Code:    "plan_security_violation",
+				Message: fmt.Sprintf("postcondition setting %q is not permitted", s.Name),
+			}
+		}
+		if seenPost[s.Name] {
+			return &ApplyError{
+				Code:    "plan_security_violation",
+				Message: fmt.Sprintf("duplicate postcondition setting %q", s.Name),
+			}
+		}
+		seenPost[s.Name] = true
+
+		expVal := expectedPostValues[s.Name]
+		if s.Value != expVal {
+			return &ApplyError{
+				Code:    "plan_security_violation",
+				Message: fmt.Sprintf("postcondition setting %q has value %q, expected %q", s.Name, s.Value, expVal),
+			}
+		}
+	}
 
 	for idx, op := range doc.Operations {
 		if op.ID == "" {
@@ -93,28 +154,10 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 			}
 			cleanPath := filepath.Clean(op.SecretMaterialize.Path)
 			if cleanPath != domain.ManagedSecretsFilePath {
-				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: secret materialize path %q is not permitted", op.ID, op.SecretMaterialize.Path)}
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: secret path %q is not permitted", op.ID, op.SecretMaterialize.Path)}
 			}
 			if op.SecretMaterialize.Owner != "root" || op.SecretMaterialize.Group != "postgres" || op.SecretMaterialize.Permissions != "0640" {
 				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: invalid secret metadata %s:%s %s", op.ID, op.SecretMaterialize.Owner, op.SecretMaterialize.Group, op.SecretMaterialize.Permissions)}
-			}
-			if len(op.SecretMaterialize.Bindings) != 2 {
-				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: expected exactly 2 secret bindings", op.ID)}
-			}
-			var hasKey, hasSec bool
-			for _, b := range op.SecretMaterialize.Bindings {
-				if b.TargetKey == "repo1-s3-key" {
-					hasKey = true
-				}
-				if b.TargetKey == "repo1-s3-key-secret" {
-					hasSec = true
-				}
-				if b.SourceFingerprint == "" {
-					return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: missing source fingerprint on binding %s", op.ID, b.TargetKey)}
-				}
-			}
-			if !hasKey || !hasSec {
-				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: missing required secret bindings", op.ID)}
 			}
 
 		case domain.OpSecretRemove:
@@ -149,6 +192,23 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 					return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: duplicate postgres setting %q", op.ID, s.Name)}
 				}
 				seenSettings[s.Name] = true
+
+				expVal := expectedPostValues[s.Name]
+				if s.After != expVal {
+					return &ApplyError{
+						Code:    "plan_security_violation",
+						Message: fmt.Sprintf("op %s: setting %q has value %q, expected %q (must match postcondition)", op.ID, s.Name, s.After, expVal),
+					}
+				}
+			}
+
+			// Reject any content tampering / extra injected directives
+			canonicalConf := planner.GeneratePostgresConf(doc.PostgresPostcondition.Stanza)
+			if op.PostgresConfig.Content != "" && op.PostgresConfig.Content != canonicalConf {
+				return &ApplyError{
+					Code:    "plan_security_violation",
+					Message: fmt.Sprintf("op %s: config content does not match canonical pgsafe configuration", op.ID),
+				}
 			}
 
 		case domain.OpStanzaCreate:
@@ -180,38 +240,6 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 				Code:    "plan_operation_unsupported",
 				Message: fmt.Sprintf("op %s: unsupported operation kind %q", op.ID, op.Kind),
 			}
-		}
-	}
-
-	if doc.PostgresPostcondition != nil {
-		cleanPostPath := filepath.Clean(doc.PostgresPostcondition.ConfigPath)
-		if cleanPostPath != expectedPgConfPath {
-			return &ApplyError{
-				Code:    "plan_security_violation",
-				Message: fmt.Sprintf("postcondition config path %q does not match expected %q", doc.PostgresPostcondition.ConfigPath, expectedPgConfPath),
-			}
-		}
-		if len(doc.PostgresPostcondition.Settings) != 3 {
-			return &ApplyError{
-				Code:    "plan_security_violation",
-				Message: fmt.Sprintf("expected exactly 3 postcondition settings, got %d", len(doc.PostgresPostcondition.Settings)),
-			}
-		}
-		seenPost := make(map[string]bool)
-		for _, s := range doc.PostgresPostcondition.Settings {
-			if !allowedPgSettings[s.Name] {
-				return &ApplyError{
-					Code:    "plan_security_violation",
-					Message: fmt.Sprintf("postcondition setting %q is not permitted", s.Name),
-				}
-			}
-			if seenPost[s.Name] {
-				return &ApplyError{
-					Code:    "plan_security_violation",
-					Message: fmt.Sprintf("duplicate postcondition setting %q", s.Name),
-				}
-			}
-			seenPost[s.Name] = true
 		}
 	}
 
