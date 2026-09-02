@@ -202,6 +202,126 @@ func TestValidator_SettingsMismatchPostcondition_Rejected(t *testing.T) {
 	}
 }
 
+func TestValidator_SecretMaterialize_BindingsEnforced(t *testing.T) {
+	postcond := validPostcondition("main")
+	target := validTarget()
+
+	// Test 1: Only 1 binding instead of 2
+	doc1 := domain.PlanDocument{
+		SchemaVersion:         1,
+		TargetCluster:         target,
+		PostgresPostcondition: postcond,
+		Operations: []domain.Operation{
+			{
+				ID:       "mat_sec",
+				Kind:     domain.OpSecretMaterialize,
+				Category: domain.CategorySecrets,
+				Action:   domain.ActionAdd,
+				SecretMaterialize: &domain.SecretMaterializeOperation{
+					Path:        domain.ManagedSecretsFilePath,
+					Owner:       "root",
+					Group:       "postgres",
+					Permissions: "0640",
+					Bindings: []domain.SecretBinding{
+						{TargetKey: "repo1-s3-key", SourceEnv: "AWS_ACCESS_KEY_ID", SourceFingerprint: "hash1"},
+					},
+				},
+			},
+		},
+	}
+	err := executor.ValidatePlanDocument(doc1)
+	if err == nil {
+		t.Fatalf("expected error on 1 binding")
+	}
+
+	// Test 2: Unauthorized target key
+	doc2 := domain.PlanDocument{
+		SchemaVersion:         1,
+		TargetCluster:         target,
+		PostgresPostcondition: postcond,
+		Operations: []domain.Operation{
+			{
+				ID:       "mat_sec",
+				Kind:     domain.OpSecretMaterialize,
+				Category: domain.CategorySecrets,
+				Action:   domain.ActionAdd,
+				SecretMaterialize: &domain.SecretMaterializeOperation{
+					Path:        domain.ManagedSecretsFilePath,
+					Owner:       "root",
+					Group:       "postgres",
+					Permissions: "0640",
+					Bindings: []domain.SecretBinding{
+						{TargetKey: "repo1-s3-key", SourceEnv: "AWS_ACCESS_KEY_ID", SourceFingerprint: "hash1"},
+						{TargetKey: "evil-key", SourceEnv: "EVIL", SourceFingerprint: "hash2"},
+					},
+				},
+			},
+		},
+	}
+	err = executor.ValidatePlanDocument(doc2)
+	if err == nil {
+		t.Fatalf("expected error on unauthorized target key")
+	}
+
+	// Test 3: Duplicate target key
+	doc3 := domain.PlanDocument{
+		SchemaVersion:         1,
+		TargetCluster:         target,
+		PostgresPostcondition: postcond,
+		Operations: []domain.Operation{
+			{
+				ID:       "mat_sec",
+				Kind:     domain.OpSecretMaterialize,
+				Category: domain.CategorySecrets,
+				Action:   domain.ActionAdd,
+				SecretMaterialize: &domain.SecretMaterializeOperation{
+					Path:        domain.ManagedSecretsFilePath,
+					Owner:       "root",
+					Group:       "postgres",
+					Permissions: "0640",
+					Bindings: []domain.SecretBinding{
+						{TargetKey: "repo1-s3-key", SourceEnv: "AWS_ACCESS_KEY_ID", SourceFingerprint: "hash1"},
+						{TargetKey: "repo1-s3-key", SourceEnv: "AWS_SECRET_ACCESS_KEY", SourceFingerprint: "hash2"},
+					},
+				},
+			},
+		},
+	}
+	err = executor.ValidatePlanDocument(doc3)
+	if err == nil {
+		t.Fatalf("expected error on duplicate target key")
+	}
+
+	// Test 4: Empty fingerprint
+	doc4 := domain.PlanDocument{
+		SchemaVersion:         1,
+		TargetCluster:         target,
+		PostgresPostcondition: postcond,
+		Operations: []domain.Operation{
+			{
+				ID:       "mat_sec",
+				Kind:     domain.OpSecretMaterialize,
+				Category: domain.CategorySecrets,
+				Action:   domain.ActionAdd,
+				SecretMaterialize: &domain.SecretMaterializeOperation{
+					Path:        domain.ManagedSecretsFilePath,
+					Owner:       "root",
+					Group:       "postgres",
+					Permissions: "0640",
+					Bindings: []domain.SecretBinding{
+						{TargetKey: "repo1-s3-key", SourceEnv: "AWS_ACCESS_KEY_ID", SourceFingerprint: "hash1"},
+						{TargetKey: "repo1-s3-key-secret", SourceEnv: "AWS_SECRET_ACCESS_KEY", SourceFingerprint: ""},
+					},
+				},
+			},
+		},
+	}
+	err = executor.ValidatePlanDocument(doc4)
+	if err == nil {
+		t.Fatalf("expected error on empty fingerprint")
+	}
+}
+
 type fakeRunnerRecording struct {
 	commands [][]string
 }

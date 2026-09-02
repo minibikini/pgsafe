@@ -159,6 +159,25 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 			if op.SecretMaterialize.Owner != "root" || op.SecretMaterialize.Group != "postgres" || op.SecretMaterialize.Permissions != "0640" {
 				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: invalid secret metadata %s:%s %s", op.ID, op.SecretMaterialize.Owner, op.SecretMaterialize.Group, op.SecretMaterialize.Permissions)}
 			}
+			if len(op.SecretMaterialize.Bindings) != 2 {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: expected exactly 2 secret bindings, got %d", op.ID, len(op.SecretMaterialize.Bindings))}
+			}
+			seenTargets := make(map[string]bool)
+			for _, b := range op.SecretMaterialize.Bindings {
+				if b.TargetKey != "repo1-s3-key" && b.TargetKey != "repo1-s3-key-secret" {
+					return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: unauthorized secret target key %q", op.ID, b.TargetKey)}
+				}
+				if seenTargets[b.TargetKey] {
+					return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: duplicate secret target key %q", op.ID, b.TargetKey)}
+				}
+				seenTargets[b.TargetKey] = true
+				if strings.TrimSpace(b.SourceEnv) == "" {
+					return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: empty source_env for target %s", op.ID, b.TargetKey)}
+				}
+				if strings.TrimSpace(b.SourceFingerprint) == "" {
+					return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: empty source_fingerprint for target %s", op.ID, b.TargetKey)}
+				}
+			}
 
 		case domain.OpSecretRemove:
 			if op.SecretRemove == nil {
