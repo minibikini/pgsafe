@@ -168,9 +168,9 @@ func TestPlanner_UnconfiguredToDesired_S3_Shared(t *testing.T) {
 		t.Errorf("expected fingerprint fp_key_123, got: %s", secretOp.SecretMaterialize.Bindings[0].SourceFingerprint)
 	}
 
-	timerOp := opMap["create_full_timer"]
-	if timerOp.Systemd == nil || !timerOp.Systemd.Active || !timerOp.Systemd.Enabled {
-		t.Errorf("expected Active=true and Enabled=true on timer operation: %+v", timerOp.Systemd)
+	enableOp := opMap["enable_start_full_timer"]
+	if enableOp.Kind != domain.OpSystemdUnitEnableStart {
+		t.Errorf("expected OpSystemdUnitEnableStart for full timer, got: %+v", enableOp)
 	}
 }
 
@@ -753,17 +753,17 @@ func TestPlanner_InactiveTimer_TriggersSystemdUnitWrite(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	var foundFullTimer bool
+	var foundEnable bool
 	for _, op := range changes.Operations {
-		if op.ID == "create_full_timer" {
-			foundFullTimer = true
-			if !op.Systemd.Active || !op.Systemd.Enabled {
-				t.Errorf("expected Active=true and Enabled=true on timer write: %+v", op.Systemd)
+		if op.ID == "enable_start_full_timer" {
+			foundEnable = true
+			if op.Kind != domain.OpSystemdUnitEnableStart {
+				t.Errorf("expected OpSystemdUnitEnableStart on enable_start_full_timer: %+v", op)
 			}
 		}
 	}
-	if !foundFullTimer {
-		t.Errorf("expected create_full_timer operation for inactive timer")
+	if !foundEnable {
+		t.Errorf("expected enable_start_full_timer operation for inactive timer")
 	}
 }
 

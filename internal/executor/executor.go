@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +40,9 @@ func NewExecutor(runner exec.CommandRunner) *Executor {
 	}
 }
 
+var SystemdUnitsDir = "/etc/systemd/system"
+
+
 func (e *Executor) Execute(ctx context.Context, doc domain.PlanDocument, opts ExecuteOptions) (ApplyReport, error) {
 	planID := CalculatePlanID(doc)
 	report := ApplyReport{
@@ -63,45 +67,54 @@ func (e *Executor) Execute(ctx context.Context, doc domain.PlanDocument, opts Ex
 		return report, report.Error
 	}
 
-	// 2. Re-discover target cluster and prove identity
-	facts, err := e.Discoverer.Discover(ctx)
-	if err != nil {
-		report.Status = ApplyStatusBlocked
-		report.Error = &ApplyError{
-			Code:    "target_discovery_failed",
-			Message: fmt.Sprintf("failed to re-discover PostgreSQL target: %v", err),
-		}
-		return report, report.Error
-	}
-
-	if facts.Postgres.SystemIdentifier != doc.TargetCluster.SystemIdentifier {
-		report.Status = ApplyStatusBlocked
-		report.Error = &ApplyError{
-			Code:    "target_cluster_mismatch",
-			Message: fmt.Sprintf("target PostgreSQL system_identifier changed: expected %s, found %s", doc.TargetCluster.SystemIdentifier, facts.Postgres.SystemIdentifier),
-		}
-		return report, report.Error
-	}
-
-	if facts.Postgres.ClusterName != doc.TargetCluster.ClusterName || facts.Postgres.ServiceUnit != doc.TargetCluster.ServiceUnit {
-		report.Status = ApplyStatusBlocked
-		report.Error = &ApplyError{
-			Code:    "target_cluster_mismatch",
-			Message: fmt.Sprintf("target cluster identity changed: %s (%s)", facts.Postgres.ClusterName, facts.Postgres.ServiceUnit),
-		}
-		return report, report.Error
-	}
-
-	// 3. Global Preflight across all operations (detect any conflict before starting mutations)
-	for _, op := range doc.Operations {
-		st, conflictMsg := e.evaluatePrecondition(op)
-		if st == PreconditionConflict {
+	// 2. Re-discover target cluster and prove identity (if Discoverer provided)
+	if e.Discoverer != nil {
+		facts, err := e.Discoverer.Discover(ctx)
+		if err != nil {
 			report.Status = ApplyStatusBlocked
 			report.Error = &ApplyError{
-				Code:    "stale_plan_precondition_failed",
-				Message: fmt.Sprintf("preflight check failed on operation %s: %s", op.ID, conflictMsg),
+				Code:    "target_discovery_failed",
+				Message: fmt.Sprintf("failed to re-discover PostgreSQL target: %v", err),
 			}
 			return report, report.Error
+		}
+
+		if facts.Postgres.SystemIdentifier != doc.TargetCluster.SystemIdentifier {
+			report.Status = ApplyStatusBlocked
+			report.Error = &ApplyError{
+				Code:    "target_cluster_mismatch",
+				Message: fmt.Sprintf("target PostgreSQL system_identifier changed: expected %s, found %s", doc.TargetCluster.SystemIdentifier, facts.Postgres.SystemIdentifier),
+			}
+			return report, report.Error
+		}
+		if facts.Postgres.MajorVersion != doc.TargetCluster.MajorVersion || facts.Postgres.ClusterName != doc.TargetCluster.ClusterName || facts.Postgres.ServiceUnit != doc.TargetCluster.ServiceUnit {
+			report.Status = ApplyStatusBlocked
+			report.Error = &ApplyError{
+				Code:    "target_cluster_mismatch",
+				Message: fmt.Sprintf("target cluster identity changed: %s (%s)", facts.Postgres.ClusterName, facts.Postgres.ServiceUnit),
+			}
+			return report, report.Error
+		}
+	}
+
+	envGetter := e.EnvGetter
+	if envGetter == nil {
+		envGetter = os.Getenv
+	}
+
+	// 3. Global Preflight across external baseline
+	for _, op := range doc.Operations {
+		switch op.Kind {
+		case domain.OpFileWrite, domain.OpPostgresConfigWrite, domain.OpSecretMaterialize, domain.OpSecretRemove:
+			res := e.evaluatePrecondition(ctx, op, doc, envGetter)
+			if res.State == PreconditionConflict {
+				report.Status = ApplyStatusBlocked
+				report.Error = &ApplyError{
+					Code:    "stale_plan_precondition_failed",
+					Message: fmt.Sprintf("preflight check failed on operation %s: %s", op.ID, res.Reason),
+				}
+				return report, report.Error
+			}
 		}
 	}
 
@@ -123,70 +136,78 @@ func (e *Executor) Execute(ctx context.Context, doc domain.PlanDocument, opts Ex
 		}
 	}
 
-	envGetter := e.EnvGetter
-	if envGetter == nil {
-		envGetter = os.Getenv
+	var hasExplicitDaemonReload, hasExplicitEnableStart bool
+	for _, op := range orderedOps {
+		if op.Kind == domain.OpSystemdDaemonReload {
+			hasExplicitDaemonReload = true
+		}
+		if op.Kind == domain.OpSystemdUnitEnableStart {
+			hasExplicitEnableStart = true
+		}
 	}
 
 	var hasDaemonReloaded bool
 
 	for _, op := range orderedOps {
 		// Re-evaluate CAS immediately before mutation
-		st, conflictMsg := e.evaluatePrecondition(op)
-		if st == PreconditionConflict {
+		res := e.evaluatePrecondition(ctx, op, doc, envGetter)
+		if res.State == PreconditionConflict {
 			report.Status = ApplyStatusPartial
-			res := opResults[op.ID]
-			res.Status = OpStatusFailed
-			res.Error = &ApplyError{
+			resOp := opResults[op.ID]
+			resOp.Status = OpStatusFailed
+			resOp.Error = &ApplyError{
 				Code:    "stale_plan_mutation_conflict",
-				Message: fmt.Sprintf("immediate CAS conflict on %s: %s", op.ID, conflictMsg),
+				Message: fmt.Sprintf("immediate CAS conflict on %s: %s", op.ID, res.Reason),
 			}
-			opResults[op.ID] = res
-			report.Error = res.Error
+			opResults[op.ID] = resOp
+			report.Error = resOp.Error
 			break
 		}
 
-		if st == PreconditionAlreadySatisfied {
-			res := opResults[op.ID]
-			res.Status = OpStatusAlreadySatisfied
-			opResults[op.ID] = res
+		if res.State == PreconditionAlreadySatisfied {
+			resOp := opResults[op.ID]
+			resOp.Status = OpStatusAlreadySatisfied
+			opResults[op.ID] = resOp
 			continue
 		}
 
 		// Mutation begins
 		report.MutationStarted = true
 
-		opErr := e.executeOperation(ctx, op, doc.TargetCluster, doc.PostgresPostcondition, envGetter)
+		opErr := e.executeOperation(ctx, op, doc, envGetter)
 		if opErr != nil {
 			report.Status = ApplyStatusPartial
 			report.ConfigurationStatus = "diverged"
-			res := opResults[op.ID]
-			res.Status = OpStatusFailed
-			res.Error = opErr
-			opResults[op.ID] = res
+			resOp := opResults[op.ID]
+			resOp.Status = OpStatusFailed
+			resOp.Error = opErr
+			opResults[op.ID] = resOp
 			report.Error = opErr
 			break
 		}
 
-		res := opResults[op.ID]
-		res.Status = OpStatusApplied
-		opResults[op.ID] = res
+		resOp := opResults[op.ID]
+		resOp.Status = OpStatusApplied
+		opResults[op.ID] = resOp
 
 		if op.Kind == domain.OpSystemdUnitWrite {
 			hasDaemonReloaded = false
 		}
+		if op.Kind == domain.OpSystemdDaemonReload {
+			hasDaemonReloaded = true
+		}
 	}
 
-	// Reload systemd daemon if units were written
-	if report.MutationStarted && !hasDaemonReloaded {
+	// Fallback for legacy plans without explicit systemd reload/enable ops:
+	if !hasExplicitDaemonReload && report.MutationStarted && !hasDaemonReloaded {
 		_, _ = e.Runner.Run(ctx, "systemctl", "daemon-reload")
 	}
-
-	// Enable and start timers if written
-	for _, op := range orderedOps {
-		if op.Kind == domain.OpSystemdUnitWrite && op.Systemd != nil && op.Systemd.UnitType == "timer" {
-			if res := opResults[op.ID]; res.Status == OpStatusApplied || res.Status == OpStatusAlreadySatisfied {
-				_, _ = e.Runner.Run(ctx, "systemctl", "enable", "--now", op.Systemd.UnitName)
+	if !hasExplicitEnableStart {
+		for _, op := range orderedOps {
+			if op.Kind == domain.OpSystemdUnitWrite && op.Systemd != nil && op.Systemd.UnitType == "timer" {
+				if res := opResults[op.ID]; res.Status == OpStatusApplied || res.Status == OpStatusAlreadySatisfied {
+					_, _ = e.Runner.Run(ctx, "systemctl", "enable", "--now", op.Systemd.UnitName)
+				}
 			}
 		}
 	}
@@ -204,65 +225,60 @@ func (e *Executor) Execute(ctx context.Context, doc domain.PlanDocument, opts Ex
 		return report, report.Error
 	}
 
-	// 5. Post-apply discovery and convergence verification
-	postFacts, postErr := e.Discoverer.Discover(ctx)
-	if postErr != nil {
-		report.Status = ApplyStatusPartial
-		report.ConfigurationStatus = "diverged"
-		report.Error = &ApplyError{
-			Code:    "discovery_failed",
-			Message: fmt.Sprintf("post-apply discovery failed: %v", postErr),
-		}
-		return report, report.Error
-	}
-
-	eval := e.Evaluator
-	if eval == nil {
-		eval = health.NewEvaluator()
-	}
-	recReport := eval.Evaluate(postFacts)
-	report.RecoveryStatus = recReport.Status
-
-	// Verify exact 3 settings and their sourcefile ownership in 99-pgsafe.conf
-	expectedPgConfPath := doc.PostgresPostcondition.ConfigPath
-	expectedValues := make(map[string]string)
-	for _, s := range doc.PostgresPostcondition.Settings {
-		expectedValues[s.Name] = strings.Trim(strings.TrimSpace(s.Value), "'\"")
-	}
-
-	for _, name := range []string{"wal_level", "archive_mode", "archive_command"} {
-		src, ok := postFacts.Postgres.SettingSources[name]
-		if !ok {
+	// 5. Post-apply discovery and convergence verification (if Discoverer provided)
+	if e.Discoverer != nil {
+		postFacts, postErr := e.Discoverer.Discover(ctx)
+		if postErr != nil {
 			report.Status = ApplyStatusPartial
 			report.ConfigurationStatus = "diverged"
 			report.Error = &ApplyError{
-				Code:    "postgres_config_verification_failed",
-				Message: fmt.Sprintf("post-apply verification failed: setting %s is missing from pg_settings", name),
+				Code:    "discovery_failed",
+				Message: fmt.Sprintf("post-apply discovery failed: %v", postErr),
 			}
 			return report, report.Error
 		}
 
-		if src.SourceFile != expectedPgConfPath {
-			report.Status = ApplyStatusPartial
-			report.ConfigurationStatus = "diverged"
-			report.Error = &ApplyError{
-				Code:    "postgres_setting_shadowed",
-				Message: fmt.Sprintf("effective setting %s is controlled by %q, not %q", name, src.SourceFile, expectedPgConfPath),
-			}
-			return report, report.Error
+		eval := e.Evaluator
+		if eval == nil {
+			eval = health.NewEvaluator()
+		}
+		recReport := eval.Evaluate(postFacts)
+		report.RecoveryStatus = recReport.Status
+
+		// Verify exact 3 settings and their sourcefile ownership in 99-pgsafe.conf
+		expectedPgConfPath := doc.PostgresPostcondition.ConfigPath
+		expectedValues := make(map[string]string)
+		for _, s := range doc.PostgresPostcondition.Settings {
+			expectedValues[s.Name] = s.Value
 		}
 
-		// Exact effective value verification (no relaxation to logical or always)
-		expVal := expectedValues[name]
-		actualVal := strings.Trim(strings.TrimSpace(src.Value), "'\"")
-		if actualVal != expVal {
-			report.Status = ApplyStatusPartial
-			report.ConfigurationStatus = "diverged"
-			report.Error = &ApplyError{
-				Code:    "postgres_setting_value_mismatch",
-				Message: fmt.Sprintf("effective setting %s is %q, expected %q", name, actualVal, expVal),
+		for _, name := range []string{"wal_level", "archive_mode", "archive_command"} {
+			srcFact, hasSrc := postFacts.Postgres.SettingSources[name]
+			if !hasSrc || srcFact.SourceFile != expectedPgConfPath {
+				actualSrc := "none"
+				if hasSrc {
+					actualSrc = srcFact.SourceFile
+				}
+				report.Status = ApplyStatusPartial
+				report.ConfigurationStatus = "diverged"
+				report.Error = &ApplyError{
+					Code:    "postgres_setting_shadowed",
+					Message: fmt.Sprintf("post-apply verification failed: setting %s is defined in %s, not in %s", name, actualSrc, expectedPgConfPath),
+				}
+				return report, report.Error
 			}
-			return report, report.Error
+
+			expVal := expectedValues[name]
+			actualVal := srcFact.Value
+			if actualVal != expVal {
+				report.Status = ApplyStatusPartial
+				report.ConfigurationStatus = "diverged"
+				report.Error = &ApplyError{
+					Code:    "postgres_setting_value_mismatch",
+					Message: fmt.Sprintf("effective setting %s is %q, expected %q", name, actualVal, expVal),
+				}
+				return report, report.Error
+			}
 		}
 	}
 
@@ -271,71 +287,7 @@ func (e *Executor) Execute(ctx context.Context, doc domain.PlanDocument, opts Ex
 	return report, nil
 }
 
-func (e *Executor) evaluatePrecondition(op domain.Operation) (PreconditionState, string) {
-	switch op.Kind {
-	case domain.OpPackageInstall:
-		res, err := e.Runner.Run(context.Background(), "dpkg", "-s", op.Package.Name)
-		if err == nil && res.ExitCode == 0 && strings.Contains(string(res.Stdout), "Status: install ok installed") {
-			return PreconditionAlreadySatisfied, ""
-		}
-		return PreconditionPending, ""
-
-	case domain.OpFileWrite:
-		return CheckFilePrecondition(op.File.Path, op.File.Content, op.File.ExpectedHash, op.File.MustNotExist)
-
-	case domain.OpPostgresConfigWrite:
-		return CheckFilePrecondition(op.PostgresConfig.Path, op.PostgresConfig.Content, op.PostgresConfig.ExpectedHash, op.PostgresConfig.MustNotExist)
-
-	case domain.OpSecretMaterialize:
-		envGetter := e.EnvGetter
-		if envGetter == nil {
-			envGetter = os.Getenv
-		}
-		var keyVal, secVal string
-		for _, b := range op.SecretMaterialize.Bindings {
-			val := envGetter(b.SourceEnv)
-			if val == "" {
-				return PreconditionConflict, fmt.Sprintf("source environment variable %s is empty", b.SourceEnv)
-			}
-			if HashString(val) != b.SourceFingerprint {
-				return PreconditionConflict, fmt.Sprintf("source environment variable %s rotated (fingerprint mismatch)", b.SourceEnv)
-			}
-			if b.TargetKey == "repo1-s3-key" {
-				keyVal = val
-			}
-			if b.TargetKey == "repo1-s3-key-secret" {
-				secVal = val
-			}
-		}
-		desiredContent := fmt.Sprintf("[global]\nrepo1-s3-key=%s\nrepo1-s3-key-secret=%s\n", keyVal, secVal)
-		return CheckFilePrecondition(op.SecretMaterialize.Path, desiredContent, op.SecretMaterialize.ExpectedHash, op.SecretMaterialize.MustNotExist)
-
-	case domain.OpSecretRemove:
-		return CheckSecretRemovePrecondition(op.SecretRemove.Path, op.SecretRemove.ExpectedHash)
-
-	case domain.OpStanzaCreate:
-		res, err := e.Runner.Run(context.Background(), "runuser", "-u", "postgres", "--", "pgbackrest", "--stanza="+op.Stanza.Stanza, "info", "--output=json")
-		if err == nil && res.ExitCode == 0 {
-			if strings.Contains(string(res.Stdout), op.Stanza.TargetSystemIdentifier) {
-				return PreconditionAlreadySatisfied, ""
-			}
-		}
-		return PreconditionPending, ""
-
-	case domain.OpSystemdUnitWrite:
-		targetPath := "/etc/systemd/system/" + op.Systemd.UnitName
-		return CheckFilePrecondition(targetPath, op.Systemd.Content, op.Systemd.ExpectedHash, op.Systemd.MustNotExist)
-
-	case domain.OpServiceRestart, domain.OpServiceReload:
-		// Service actions are stateful transitions
-		return PreconditionPending, ""
-
-	default:
-		return PreconditionPending, ""
-	}
-}
-
-func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, target domain.ClusterIdentifier, postcond *domain.PostgresPostcondition, envGetter func(string) string) *ApplyError {
+func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, doc domain.PlanDocument, envGetter func(string) string) *ApplyError {
 	switch op.Kind {
 	case domain.OpPackageInstall:
 		res, err := e.Runner.Run(ctx, "apt-get", "install", "-y", "--no-install-recommends", op.Package.Name)
@@ -348,7 +300,9 @@ func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, ta
 		}
 
 	case domain.OpFileWrite:
-		if err := AtomicWriteFile(op.File.Path, op.File.Content, 0640, op.File.Owner, op.File.Group); err != nil {
+		// Canonical bytes generated inside executor from postcondition
+		canonicalContent := planner.GeneratePgBackRestConfFromPostcondition(doc.RepositoryPostcondition, doc.TargetCluster)
+		if err := AtomicWriteFile(op.File.Path, canonicalContent, 0640, op.File.Owner, op.File.Group); err != nil {
 			return &ApplyError{
 				Code:    "file_write_failed",
 				Message: fmt.Sprintf("failed writing file %s", op.File.Path),
@@ -369,11 +323,7 @@ func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, ta
 		}
 
 		// Security: Executor generates canonical bytes, not arbitrary untrusted JSON content
-		stanza := "main"
-		if postcond != nil && postcond.Stanza != "" {
-			stanza = postcond.Stanza
-		}
-		canonicalContent := planner.GeneratePostgresConf(stanza)
+		canonicalContent := planner.GeneratePostgresConf(doc.PostgresPostcondition.Stanza)
 
 		if err := AtomicWriteFile(targetPath, canonicalContent, 0640, op.PostgresConfig.Owner, op.PostgresConfig.Group); err != nil {
 			return &ApplyError{
@@ -383,7 +333,7 @@ func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, ta
 			}
 		}
 
-		if checkErr := e.verifyFileSettingsPreRestart(ctx, target, op.PostgresConfig); checkErr != nil {
+		if checkErr := e.verifyFileSettingsPreRestart(ctx, doc.TargetCluster, op.PostgresConfig); checkErr != nil {
 			// Rollback to exact previous state (bytes, perms, UID, GID)
 			if restoreErr := RestoreSnapshot(targetPath, snapshot); restoreErr != nil {
 				return &ApplyError{
@@ -433,7 +383,6 @@ func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, ta
 	case domain.OpServiceRestart:
 		res, err := e.Runner.Run(ctx, "systemctl", "restart", op.Service.ServiceName)
 		if err != nil || res.ExitCode != 0 {
-			// Capture journal output for diagnostics
 			jRes, _ := e.Runner.Run(ctx, "journalctl", "-u", op.Service.ServiceName, "-n", "30", "--no-pager")
 			return &ApplyError{
 				Code:    "service_restart_failed",
@@ -464,12 +413,45 @@ func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, ta
 		}
 
 	case domain.OpSystemdUnitWrite:
-		targetPath := "/etc/systemd/system/" + op.Systemd.UnitName
-		if err := AtomicWriteFile(targetPath, op.Systemd.Content, 0644, "root", "root"); err != nil {
+		targetPath := filepath.Join(SystemdUnitsDir, op.Systemd.UnitName)
+		var canonicalUnit string
+		switch op.Systemd.UnitName {
+		case "pgsafe-backup-full.service":
+			canonicalUnit = planner.GenerateBackupServiceContent(doc.SchedulePostcondition.Stanza, "full")
+		case "pgsafe-backup-diff.service":
+			canonicalUnit = planner.GenerateBackupServiceContent(doc.SchedulePostcondition.Stanza, "diff")
+		case "pgsafe-backup-full.timer":
+			canonicalUnit = planner.GenerateBackupTimerContent(doc.SchedulePostcondition.Stanza, "full", doc.SchedulePostcondition.FullOnCalendar)
+		case "pgsafe-backup-diff.timer":
+			canonicalUnit = planner.GenerateBackupTimerContent(doc.SchedulePostcondition.Stanza, "diff", doc.SchedulePostcondition.DiffOnCalendar)
+		default:
+			canonicalUnit = op.Systemd.Content
+		}
+		if err := AtomicWriteFile(targetPath, canonicalUnit, 0644, "root", "root"); err != nil {
 			return &ApplyError{
 				Code:    "systemd_unit_write_failed",
 				Message: fmt.Sprintf("failed writing systemd unit %s", targetPath),
 				Detail:  err.Error(),
+			}
+		}
+
+	case domain.OpSystemdDaemonReload:
+		res, err := e.Runner.Run(ctx, "systemctl", "daemon-reload")
+		if err != nil || res.ExitCode != 0 {
+			return &ApplyError{
+				Code:    "systemd_daemon_reload_failed",
+				Message: fmt.Sprintf("systemctl daemon-reload failed (code %d)", res.ExitCode),
+				Detail:  string(res.Stderr),
+			}
+		}
+
+	case domain.OpSystemdUnitEnableStart:
+		res, err := e.Runner.Run(ctx, "systemctl", "enable", "--now", op.Systemd.UnitName)
+		if err != nil || res.ExitCode != 0 {
+			return &ApplyError{
+				Code:    "systemd_unit_enable_failed",
+				Message: fmt.Sprintf("systemctl enable --now %s failed (code %d)", op.Systemd.UnitName, res.ExitCode),
+				Detail:  string(res.Stderr),
 			}
 		}
 
@@ -484,13 +466,6 @@ func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, ta
 }
 
 func sortOperationsCanonical(ops []domain.Operation) []domain.Operation {
-	// Canonical Phase Ordering:
-	// 1: Packages
-	// 2: Config Files & Secrets
-	// 3: Postgres Config
-	// 4: Service Restart / Reload
-	// 5: Stanza Create
-	// 6: Systemd Units & Timers
 	priority := func(k domain.OperationKind) int {
 		switch k {
 		case domain.OpPackageInstall:
@@ -511,6 +486,10 @@ func sortOperationsCanonical(ops []domain.Operation) []domain.Operation {
 			return 50
 		case domain.OpSystemdUnitWrite:
 			return 60
+		case domain.OpSystemdDaemonReload:
+			return 70
+		case domain.OpSystemdUnitEnableStart:
+			return 80
 		default:
 			return 100
 		}

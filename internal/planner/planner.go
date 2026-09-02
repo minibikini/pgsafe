@@ -207,6 +207,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		ClusterName:      pg.ClusterName,
 		ServiceUnit:      pg.ServiceUnit,
 		SocketDirectory:  pg.SocketDirectory,
+		DataDirectory:    pg.DataDirectory,
 		Port:             pg.Port,
 		ClusterUser:      pg.ClusterUser,
 	}
@@ -304,13 +305,20 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 			RequiresRestart: needsRestart,
 			RequiresReload:  needsReload && !needsRestart,
 			PostgresConfig: &domain.PostgresConfigOperation{
-				Path:            state.Host.PostgresConfigState.Path,
-				Content:         expectedPgConf,
-				Owner:           "root",
-				Group:           "postgres",
-				Permissions:     "0640",
-				MustNotExist:    mustNotExist,
-				ExpectedHash:    expectedHash,
+				Path:         state.Host.PostgresConfigState.Path,
+				Content:      expectedPgConf,
+				Owner:        "root",
+				Group:        "postgres",
+				Permissions:  "0640",
+				MustNotExist: mustNotExist,
+				ExpectedHash: expectedHash,
+				Before: domain.FileState{
+					Exists:      state.Host.PostgresConfigState.Exists,
+					SHA256:      state.Host.PostgresConfigState.Hash,
+					Owner:       state.Host.PostgresConfigState.Owner,
+					Group:       state.Host.PostgresConfigState.Group,
+					Permissions: state.Host.PostgresConfigState.Permissions,
+				},
 				Settings:        settings,
 				RequiresRestart: needsRestart,
 				RequiresReload:  needsReload && !needsRestart,
@@ -350,6 +358,13 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 				Permissions:  "0640",
 				ExpectedHash: expectedHash,
 				MustNotExist: mustNotExist,
+				Before: domain.FileState{
+					Exists:      state.Host.ConfigState.ManagedFileExists,
+					SHA256:      state.Host.ConfigState.ManagedHash,
+					Owner:       state.Host.ConfigState.Owner,
+					Group:       state.Host.ConfigState.Group,
+					Permissions: state.Host.ConfigState.Permissions,
+				},
 			},
 		})
 	}
@@ -411,6 +426,13 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 					Permissions:  "0640",
 					MustNotExist: mustNotExist,
 					ExpectedHash: expectedHash,
+					Before: domain.FileState{
+						Exists:      state.Host.SecretConfigState.Exists,
+						SHA256:      state.Host.SecretConfigState.Hash,
+						Owner:       state.Host.SecretConfigState.Owner,
+						Group:       state.Host.SecretConfigState.Group,
+						Permissions: state.Host.SecretConfigState.Permissions,
+					},
 					Bindings:     bindings,
 				},
 			})
@@ -426,6 +448,13 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 			SecretRemove: &domain.SecretRemoveOperation{
 				Path:         domain.ManagedSecretsFilePath,
 				ExpectedHash: state.Host.SecretConfigState.Hash,
+				Before: domain.FileState{
+					Exists:      state.Host.SecretConfigState.Exists,
+					SHA256:      state.Host.SecretConfigState.Hash,
+					Owner:       state.Host.SecretConfigState.Owner,
+					Group:       state.Host.SecretConfigState.Group,
+					Permissions: state.Host.SecretConfigState.Permissions,
+				},
 			},
 		})
 	}
@@ -453,9 +482,11 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 	diffTmrContent := GenerateBackupTimerContent(cfg.Stanza, "diff", cfg.Schedule.DiffOnCalendar)
 
 	sysd := state.Host.SystemdState
+	var unitWritten bool
 
 	// full service
 	if !sysd.FullService.Exists || strings.TrimSpace(sysd.FullService.Content) != strings.TrimSpace(fullSvcContent) {
+		unitWritten = true
 		ops = append(ops, domain.Operation{
 			ID:       "create_full_service",
 			Kind:     domain.OpSystemdUnitWrite,
@@ -468,12 +499,22 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 				Content:      fullSvcContent,
 				MustNotExist: !sysd.FullService.Exists,
 				ExpectedHash: sysd.FullService.Hash,
+				Before: domain.FileState{
+					Exists:      sysd.FullService.Exists,
+					SHA256:      sysd.FullService.Hash,
+					Owner:       "root",
+					Group:       "root",
+					Permissions: "0644",
+				},
 			},
 		})
 	}
 
-	// full timer (requires Existence, Content match, Enabled, and Active)
-	if !sysd.FullTimer.Exists || strings.TrimSpace(sysd.FullTimer.Content) != strings.TrimSpace(fullTmrContent) || !sysd.FullTimer.Enabled || !sysd.FullTimer.Active {
+	// full timer
+	var fullTimerNeedsEnable bool
+	if !sysd.FullTimer.Exists || strings.TrimSpace(sysd.FullTimer.Content) != strings.TrimSpace(fullTmrContent) {
+		unitWritten = true
+		fullTimerNeedsEnable = true
 		ops = append(ops, domain.Operation{
 			ID:       "create_full_timer",
 			Kind:     domain.OpSystemdUnitWrite,
@@ -485,16 +526,24 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 				UnitType:     "timer",
 				Content:      fullTmrContent,
 				OnCalendar:   cfg.Schedule.FullOnCalendar,
-				Enabled:      true,
-				Active:       true,
 				MustNotExist: !sysd.FullTimer.Exists,
 				ExpectedHash: sysd.FullTimer.Hash,
+				Before: domain.FileState{
+					Exists:      sysd.FullTimer.Exists,
+					SHA256:      sysd.FullTimer.Hash,
+					Owner:       "root",
+					Group:       "root",
+					Permissions: "0644",
+				},
 			},
 		})
+	} else if !sysd.FullTimer.Enabled || !sysd.FullTimer.Active {
+		fullTimerNeedsEnable = true
 	}
 
 	// diff service
 	if !sysd.DiffService.Exists || strings.TrimSpace(sysd.DiffService.Content) != strings.TrimSpace(diffSvcContent) {
+		unitWritten = true
 		ops = append(ops, domain.Operation{
 			ID:       "create_diff_service",
 			Kind:     domain.OpSystemdUnitWrite,
@@ -507,12 +556,22 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 				Content:      diffSvcContent,
 				MustNotExist: !sysd.DiffService.Exists,
 				ExpectedHash: sysd.DiffService.Hash,
+				Before: domain.FileState{
+					Exists:      sysd.DiffService.Exists,
+					SHA256:      sysd.DiffService.Hash,
+					Owner:       "root",
+					Group:       "root",
+					Permissions: "0644",
+				},
 			},
 		})
 	}
 
-	// diff timer (requires Existence, Content match, Enabled, and Active)
-	if !sysd.DiffTimer.Exists || strings.TrimSpace(sysd.DiffTimer.Content) != strings.TrimSpace(diffTmrContent) || !sysd.DiffTimer.Enabled || !sysd.DiffTimer.Active {
+	// diff timer
+	var diffTimerNeedsEnable bool
+	if !sysd.DiffTimer.Exists || strings.TrimSpace(sysd.DiffTimer.Content) != strings.TrimSpace(diffTmrContent) {
+		unitWritten = true
+		diffTimerNeedsEnable = true
 		ops = append(ops, domain.Operation{
 			ID:       "create_diff_timer",
 			Kind:     domain.OpSystemdUnitWrite,
@@ -524,10 +583,55 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 				UnitType:     "timer",
 				Content:      diffTmrContent,
 				OnCalendar:   cfg.Schedule.DiffOnCalendar,
-				Enabled:      true,
-				Active:       true,
 				MustNotExist: !sysd.DiffTimer.Exists,
 				ExpectedHash: sysd.DiffTimer.Hash,
+				Before: domain.FileState{
+					Exists:      sysd.DiffTimer.Exists,
+					SHA256:      sysd.DiffTimer.Hash,
+					Owner:       "root",
+					Group:       "root",
+					Permissions: "0644",
+				},
+			},
+		})
+	} else if !sysd.DiffTimer.Enabled || !sysd.DiffTimer.Active {
+		diffTimerNeedsEnable = true
+	}
+
+	if unitWritten {
+		ops = append(ops, domain.Operation{
+			ID:       "reload_systemd_daemon",
+			Kind:     domain.OpSystemdDaemonReload,
+			Category: domain.CategoryScheduling,
+			Action:   domain.ActionModify,
+			Summary:  "systemd daemon-reload",
+		})
+	}
+
+	if fullTimerNeedsEnable {
+		ops = append(ops, domain.Operation{
+			ID:       "enable_start_full_timer",
+			Kind:     domain.OpSystemdUnitEnableStart,
+			Category: domain.CategoryScheduling,
+			Action:   domain.ActionModify,
+			Summary:  "enable and start pgsafe-backup-full.timer",
+			Systemd: &domain.SystemdOperation{
+				UnitName: "pgsafe-backup-full.timer",
+				UnitType: "timer",
+			},
+		})
+	}
+
+	if diffTimerNeedsEnable {
+		ops = append(ops, domain.Operation{
+			ID:       "enable_start_diff_timer",
+			Kind:     domain.OpSystemdUnitEnableStart,
+			Category: domain.CategoryScheduling,
+			Action:   domain.ActionModify,
+			Summary:  "enable and start pgsafe-backup-diff.timer",
+			Systemd: &domain.SystemdOperation{
+				UnitName: "pgsafe-backup-diff.timer",
+				UnitType: "timer",
 			},
 		})
 	}
@@ -574,6 +678,32 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 			{Name: "archive_mode", Value: "on"},
 			{Name: "archive_command", Value: GenerateArchiveCommand(cfg.Stanza)},
 		},
+	}
+
+	var s3Post *domain.S3Postcondition
+	if cfg.Repository.Type == domain.RepoTypeS3 {
+		s3Post = &domain.S3Postcondition{
+			Bucket:   cfg.Repository.Bucket,
+			Region:   cfg.Repository.Region,
+			Endpoint: cfg.Repository.Endpoint,
+			Prefix:   cfg.Repository.Prefix,
+			Auth:     cfg.Repository.S3Auth,
+		}
+	}
+
+	changes.RepositoryPostcondition = &domain.RepositoryPostcondition{
+		Stanza:        cfg.Stanza,
+		Type:          cfg.Repository.Type,
+		PosixPath:     cfg.Repository.PosixPath,
+		S3:            s3Post,
+		RetentionFull: cfg.RetentionFull,
+		RetentionDiff: cfg.RetentionDiff,
+	}
+
+	changes.SchedulePostcondition = &domain.SchedulePostcondition{
+		Stanza:         cfg.Stanza,
+		FullOnCalendar: cfg.Schedule.FullOnCalendar,
+		DiffOnCalendar: cfg.Schedule.DiffOnCalendar,
 	}
 	return changes, nil
 }
@@ -696,3 +826,34 @@ Persistent=true
 WantedBy=timers.target
 `, backupType, stanza, onCalendar)
 }
+
+func GeneratePgBackRestConfFromPostcondition(repo *domain.RepositoryPostcondition, target domain.ClusterIdentifier) string {
+	if repo == nil {
+		return ""
+	}
+	cfg := domain.DesiredConfig{
+		Stanza: repo.Stanza,
+		Repository: domain.RepositoryConfig{
+			Type:      repo.Type,
+			PosixPath: repo.PosixPath,
+		},
+		RetentionFull: repo.RetentionFull,
+		RetentionDiff: repo.RetentionDiff,
+	}
+	if repo.S3 != nil {
+		cfg.Repository.Bucket = repo.S3.Bucket
+		cfg.Repository.Region = repo.S3.Region
+		cfg.Repository.Endpoint = repo.S3.Endpoint
+		cfg.Repository.Prefix = repo.S3.Prefix
+		cfg.Repository.S3Auth = repo.S3.Auth
+	}
+	pg := domain.PostgresFacts{
+		ClusterName:     target.ClusterName,
+		DataDirectory:   target.DataDirectory,
+		Port:            target.Port,
+		SocketDirectory: target.SocketDirectory,
+		ClusterUser:     target.ClusterUser,
+	}
+	return GeneratePgBackRestConf(cfg, pg)
+}
+

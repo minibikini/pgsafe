@@ -382,7 +382,7 @@ echo "[Phase 6] Testing pgsafe apply execution, stale plan guards, and configura
 # 6.0 Plan without postcondition -> rejected with plan_invalid
 sudo bash -c "cat <<EOF > /tmp/no_postcond_plan.json
 {
-  \"schema_version\": 1,
+  \"schema_version\": 2,
   \"tool_version\": \"0.1.0\",
   \"generated_at\": \"2026-08-30T05:00:00Z\",
   \"target_cluster\": {
@@ -418,7 +418,7 @@ echo "✓ Phase 6.0 passed: plan without postcondition rejected with 'plan_inval
 # 6.1 Forged / Malicious Plan Document Rejection (Untrusted Input Protection)
 sudo bash -c "cat <<EOF > /tmp/evil_plan.json
 {
-  \"schema_version\": 1,
+  \"schema_version\": 2,
   \"tool_version\": \"0.1.0\",
   \"generated_at\": \"2026-08-30T05:00:00Z\",
   \"target_cluster\": {
@@ -437,6 +437,18 @@ sudo bash -c "cat <<EOF > /tmp/evil_plan.json
       {\"name\": \"archive_mode\", \"value\": \"on\"},
       {\"name\": \"archive_command\", \"value\": \"pgbackrest --stanza=main archive-push %p\"}
     ]
+  },
+  \"repository_postcondition\": {
+    \"stanza\": \"main\",
+    \"type\": \"posix\",
+    \"posix_path\": \"/var/lib/pgbackrest\",
+    \"retention_full\": 2,
+    \"retention_diff\": 7
+  },
+  \"schedule_postcondition\": {
+    \"stanza\": \"main\",
+    \"full_on_calendar\": \"Sun *-*-* 02:00:00\",
+    \"diff_on_calendar\": \"Mon..Sat *-*-* 02:00:00\"
   },
   \"operations\": [
     {
@@ -478,7 +490,7 @@ echo "✓ Phase 6.1 passed: forged plan document rejected with 'plan_security_vi
 # 6.2 Stale Plan Rejection: Target Cluster System Identifier Mismatch
 sudo bash -c "cat <<EOF > /tmp/stale_target_plan.json
 {
-  \"schema_version\": 1,
+  \"schema_version\": 2,
   \"tool_version\": \"0.1.0\",
   \"generated_at\": \"2026-08-30T05:00:00Z\",
   \"target_cluster\": {
@@ -497,6 +509,18 @@ sudo bash -c "cat <<EOF > /tmp/stale_target_plan.json
       {\"name\": \"archive_mode\", \"value\": \"on\"},
       {\"name\": \"archive_command\", \"value\": \"pgbackrest --stanza=main archive-push %p\"}
     ]
+  },
+  \"repository_postcondition\": {
+    \"stanza\": \"main\",
+    \"type\": \"posix\",
+    \"posix_path\": \"/var/lib/pgbackrest\",
+    \"retention_full\": 2,
+    \"retention_diff\": 7
+  },
+  \"schedule_postcondition\": {
+    \"stanza\": \"main\",
+    \"full_on_calendar\": \"Sun *-*-* 02:00:00\",
+    \"diff_on_calendar\": \"Mon..Sat *-*-* 02:00:00\"
   },
   \"operations\": []
 }

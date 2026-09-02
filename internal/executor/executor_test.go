@@ -53,9 +53,27 @@ func defaultTestPostcondition() *domain.PostgresPostcondition {
 	}
 }
 
+func defaultTestRepoPostcondition() *domain.RepositoryPostcondition {
+	return &domain.RepositoryPostcondition{
+		Stanza:        "main",
+		Type:          domain.RepoTypePosix,
+		PosixPath:     "/var/lib/pgbackrest",
+		RetentionFull: 2,
+		RetentionDiff: 7,
+	}
+}
+
+func defaultTestSchedulePostcondition() *domain.SchedulePostcondition {
+	return &domain.SchedulePostcondition{
+		Stanza:         "main",
+		FullOnCalendar: "Sun *-*-* 02:00:00",
+		DiffOnCalendar: "Mon..Sat *-*-* 02:00:00",
+	}
+}
+
 func TestValidator_ForgedPlan_RejectsDangerousPaths(t *testing.T) {
 	doc := domain.PlanDocument{
-		SchemaVersion: 1,
+		SchemaVersion: 2,
 		TargetCluster: domain.ClusterIdentifier{
 			MajorVersion:     16,
 			ClusterName:      "main",
@@ -63,7 +81,9 @@ func TestValidator_ForgedPlan_RejectsDangerousPaths(t *testing.T) {
 			SystemIdentifier: "1234567890",
 			ClusterUser:      "postgres",
 		},
-		PostgresPostcondition: defaultTestPostcondition(),
+		PostgresPostcondition:   defaultTestPostcondition(),
+		RepositoryPostcondition: defaultTestRepoPostcondition(),
+		SchedulePostcondition:   defaultTestSchedulePostcondition(),
 		Operations: []domain.Operation{
 			{
 				ID:   "evil_write",
@@ -92,7 +112,7 @@ func TestValidator_ForgedPlan_RejectsDangerousPaths(t *testing.T) {
 
 func TestValidator_ForgedPlan_RejectsDangerousUnits(t *testing.T) {
 	doc := domain.PlanDocument{
-		SchemaVersion: 1,
+		SchemaVersion: 2,
 		TargetCluster: domain.ClusterIdentifier{
 			MajorVersion:     16,
 			ClusterName:      "main",
@@ -100,7 +120,9 @@ func TestValidator_ForgedPlan_RejectsDangerousUnits(t *testing.T) {
 			SystemIdentifier: "1234567890",
 			ClusterUser:      "postgres",
 		},
-		PostgresPostcondition: defaultTestPostcondition(),
+		PostgresPostcondition:   defaultTestPostcondition(),
+		RepositoryPostcondition: defaultTestRepoPostcondition(),
+		SchedulePostcondition:   defaultTestSchedulePostcondition(),
 		Operations: []domain.Operation{
 			{
 				ID:   "evil_service",
@@ -145,7 +167,7 @@ func TestExecutor_TargetIdentityMismatch_BlocksApply(t *testing.T) {
 	}
 
 	doc := domain.PlanDocument{
-		SchemaVersion: 1,
+		SchemaVersion: 2,
 		TargetCluster: domain.ClusterIdentifier{
 			MajorVersion:     16,
 			ClusterName:      "main",
@@ -153,7 +175,9 @@ func TestExecutor_TargetIdentityMismatch_BlocksApply(t *testing.T) {
 			SystemIdentifier: "EXPECTED_SYSTEM_ID",
 			ClusterUser:      "postgres",
 		},
-		PostgresPostcondition: defaultTestPostcondition(),
+		PostgresPostcondition:   defaultTestPostcondition(),
+		RepositoryPostcondition: defaultTestRepoPostcondition(),
+		SchedulePostcondition:   defaultTestSchedulePostcondition(),
 		Operations: []domain.Operation{
 			{
 				ID:       "install_pkg",
@@ -209,7 +233,7 @@ func TestExecutor_DryRun_NoMutations(t *testing.T) {
 	}
 
 	doc := domain.PlanDocument{
-		SchemaVersion: 1,
+		SchemaVersion: 2,
 		TargetCluster: domain.ClusterIdentifier{
 			MajorVersion:     16,
 			ClusterName:      "main",
@@ -217,7 +241,9 @@ func TestExecutor_DryRun_NoMutations(t *testing.T) {
 			SystemIdentifier: "1234567890",
 			ClusterUser:      "postgres",
 		},
-		PostgresPostcondition: defaultTestPostcondition(),
+		PostgresPostcondition:   defaultTestPostcondition(),
+		RepositoryPostcondition: defaultTestRepoPostcondition(),
+		SchedulePostcondition:   defaultTestSchedulePostcondition(),
 		Operations: []domain.Operation{
 			{
 				ID:       "install_pkg",
@@ -408,9 +434,11 @@ func TestExecutor_PostApplyVerification_Shadowed_FailsWithPartialStatus(t *testi
 	}
 
 	doc := domain.PlanDocument{
-		SchemaVersion:         1,
-		TargetCluster:         target,
-		PostgresPostcondition: defaultTestPostcondition(),
+		SchemaVersion:           2,
+		TargetCluster:           target,
+		PostgresPostcondition:   defaultTestPostcondition(),
+		RepositoryPostcondition: defaultTestRepoPostcondition(),
+		SchedulePostcondition:   defaultTestSchedulePostcondition(),
 		Operations: []domain.Operation{
 			{
 				ID:       "install_pgbackrest",

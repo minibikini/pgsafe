@@ -36,32 +36,77 @@ func validPostcondition(stanza string) *domain.PostgresPostcondition {
 	}
 }
 
-func TestValidator_MissingPostcondition_Rejected(t *testing.T) {
-	doc := domain.PlanDocument{
-		SchemaVersion: 1,
-		TargetCluster: validTarget(),
-		Operations:    nil,
+func validRepoPostcondition(stanza string) *domain.RepositoryPostcondition {
+	return &domain.RepositoryPostcondition{
+		Stanza:        stanza,
+		Type:          domain.RepoTypePosix,
+		PosixPath:     "/var/lib/pgbackrest",
+		RetentionFull: 2,
+		RetentionDiff: 7,
 	}
+}
+
+func validSchedulePostcondition(stanza string) *domain.SchedulePostcondition {
+	return &domain.SchedulePostcondition{
+		Stanza:         stanza,
+		FullOnCalendar: "Sun *-*-* 02:00:00",
+		DiffOnCalendar: "Mon..Sat *-*-* 02:00:00",
+	}
+}
+
+func validDoc(stanza string) domain.PlanDocument {
+	return domain.PlanDocument{
+		SchemaVersion:           2,
+		TargetCluster:           validTarget(),
+		PostgresPostcondition:   validPostcondition(stanza),
+		RepositoryPostcondition: validRepoPostcondition(stanza),
+		SchedulePostcondition:   validSchedulePostcondition(stanza),
+	}
+}
+
+func TestValidator_SchemaVersion1_Rejected(t *testing.T) {
+	doc := validDoc("main")
+	doc.SchemaVersion = 1
 
 	err := executor.ValidatePlanDocument(doc)
 	if err == nil {
-		t.Fatalf("expected error when postcondition is missing")
+		t.Fatalf("expected error for schema_version 1")
 	}
 	appErr, ok := err.(*executor.ApplyError)
-	if !ok || appErr.Code != "plan_invalid" {
-		t.Errorf("expected plan_invalid, got %v", err)
+	if !ok || appErr.Code != "plan_schema_invalid" {
+		t.Errorf("expected plan_schema_invalid, got: %v", err)
+	}
+}
+
+func TestValidator_MissingPostconditions_Rejected(t *testing.T) {
+	// Missing PostgresPostcondition
+	doc1 := validDoc("main")
+	doc1.PostgresPostcondition = nil
+	err := executor.ValidatePlanDocument(doc1)
+	if err == nil || err.(*executor.ApplyError).Code != "plan_invalid" {
+		t.Errorf("expected plan_invalid for missing postgres_postcondition, got: %v", err)
+	}
+
+	// Missing RepositoryPostcondition
+	doc2 := validDoc("main")
+	doc2.RepositoryPostcondition = nil
+	err = executor.ValidatePlanDocument(doc2)
+	if err == nil || err.(*executor.ApplyError).Code != "plan_invalid" {
+		t.Errorf("expected plan_invalid for missing repository_postcondition, got: %v", err)
+	}
+
+	// Missing SchedulePostcondition
+	doc3 := validDoc("main")
+	doc3.SchedulePostcondition = nil
+	err = executor.ValidatePlanDocument(doc3)
+	if err == nil || err.(*executor.ApplyError).Code != "plan_invalid" {
+		t.Errorf("expected plan_invalid for missing schedule_postcondition, got: %v", err)
 	}
 }
 
 func TestValidator_Postcondition_InvalidWalLevel_Rejected(t *testing.T) {
-	postcond := validPostcondition("main")
-	postcond.Settings[0].Value = "minimal"
-
-	doc := domain.PlanDocument{
-		SchemaVersion:         1,
-		TargetCluster:         validTarget(),
-		PostgresPostcondition: postcond,
-	}
+	doc := validDoc("main")
+	doc.PostgresPostcondition.Settings[0].Value = "minimal"
 
 	err := executor.ValidatePlanDocument(doc)
 	if err == nil {
@@ -74,14 +119,8 @@ func TestValidator_Postcondition_InvalidWalLevel_Rejected(t *testing.T) {
 }
 
 func TestValidator_Postcondition_InvalidArchiveMode_Rejected(t *testing.T) {
-	postcond := validPostcondition("main")
-	postcond.Settings[1].Value = "off"
-
-	doc := domain.PlanDocument{
-		SchemaVersion:         1,
-		TargetCluster:         validTarget(),
-		PostgresPostcondition: postcond,
-	}
+	doc := validDoc("main")
+	doc.PostgresPostcondition.Settings[1].Value = "off"
 
 	err := executor.ValidatePlanDocument(doc)
 	if err == nil {
@@ -94,21 +133,13 @@ func TestValidator_Postcondition_InvalidArchiveMode_Rejected(t *testing.T) {
 }
 
 func TestValidator_StanzaDecoupledFromClusterName(t *testing.T) {
-	// Cluster name is main, but stanza is production
-	postcond := validPostcondition("production")
-
-	doc := domain.PlanDocument{
-		SchemaVersion:         1,
-		TargetCluster:         validTarget(), // ClusterName = main
-		PostgresPostcondition: postcond,      // Stanza = production
-	}
+	doc := validDoc("production")
 
 	err := executor.ValidatePlanDocument(doc)
 	if err != nil {
 		t.Fatalf("expected valid document when stanza is production and cluster is main, got %v", err)
 	}
 
-	// Verify expected archive command contains production, NOT main
 	expectedCmd := planner.GenerateArchiveCommand("production")
 	if !strings.Contains(expectedCmd, "--stanza=production") {
 		t.Errorf("expected archive command to use production stanza, got: %s", expectedCmd)
@@ -117,7 +148,7 @@ func TestValidator_StanzaDecoupledFromClusterName(t *testing.T) {
 
 func TestValidator_InjectedContent_Rejected(t *testing.T) {
 	confPath := "/etc/postgresql/16/main/conf.d/99-pgsafe.conf"
-	postcond := validPostcondition("main")
+	doc := validDoc("main")
 
 	injectedContent := `# Managed by pgsafe. Do not edit.
 wal_level = 'replica'
@@ -126,27 +157,22 @@ archive_command = 'pgbackrest --stanza=main archive-push %p'
 listen_addresses = '*'
 ssl = off
 `
-	doc := domain.PlanDocument{
-		SchemaVersion:         1,
-		TargetCluster:         validTarget(),
-		PostgresPostcondition: postcond,
-		Operations: []domain.Operation{
-			{
-				ID:       "write_pg_conf",
-				Kind:     domain.OpPostgresConfigWrite,
-				Category: domain.CategoryPostgres,
-				Action:   domain.ActionModify,
-				PostgresConfig: &domain.PostgresConfigOperation{
-					Path:        confPath,
-					Content:     injectedContent, // Injected extra directives!
-					Owner:       "root",
-					Group:       "postgres",
-					Permissions: "0640",
-					Settings: []domain.PostgresSettingOperation{
-						{Name: "wal_level", After: "replica"},
-						{Name: "archive_mode", After: "on"},
-						{Name: "archive_command", After: planner.GenerateArchiveCommand("main")},
-					},
+	doc.Operations = []domain.Operation{
+		{
+			ID:       "write_pg_conf",
+			Kind:     domain.OpPostgresConfigWrite,
+			Category: domain.CategoryPostgres,
+			Action:   domain.ActionModify,
+			PostgresConfig: &domain.PostgresConfigOperation{
+				Path:        confPath,
+				Content:     injectedContent, // Injected extra directives!
+				Owner:       "root",
+				Group:       "postgres",
+				Permissions: "0640",
+				Settings: []domain.PostgresSettingOperation{
+					{Name: "wal_level", After: "replica"},
+					{Name: "archive_mode", After: "on"},
+					{Name: "archive_command", After: planner.GenerateArchiveCommand("main")},
 				},
 			},
 		},
@@ -164,29 +190,23 @@ ssl = off
 
 func TestValidator_SettingsMismatchPostcondition_Rejected(t *testing.T) {
 	confPath := "/etc/postgresql/16/main/conf.d/99-pgsafe.conf"
-	postcond := validPostcondition("main")
-
-	doc := domain.PlanDocument{
-		SchemaVersion:         1,
-		TargetCluster:         validTarget(),
-		PostgresPostcondition: postcond,
-		Operations: []domain.Operation{
-			{
-				ID:       "write_pg_conf",
-				Kind:     domain.OpPostgresConfigWrite,
-				Category: domain.CategoryPostgres,
-				Action:   domain.ActionModify,
-				PostgresConfig: &domain.PostgresConfigOperation{
-					Path:        confPath,
-					Content:     planner.GeneratePostgresConf("main"),
-					Owner:       "root",
-					Group:       "postgres",
-					Permissions: "0640",
-					Settings: []domain.PostgresSettingOperation{
-						{Name: "wal_level", After: "logical"}, // Mismatch against postcondition replica!
-						{Name: "archive_mode", After: "on"},
-						{Name: "archive_command", After: planner.GenerateArchiveCommand("main")},
-					},
+	doc := validDoc("main")
+	doc.Operations = []domain.Operation{
+		{
+			ID:       "write_pg_conf",
+			Kind:     domain.OpPostgresConfigWrite,
+			Category: domain.CategoryPostgres,
+			Action:   domain.ActionModify,
+			PostgresConfig: &domain.PostgresConfigOperation{
+				Path:        confPath,
+				Content:     planner.GeneratePostgresConf("main"),
+				Owner:       "root",
+				Group:       "postgres",
+				Permissions: "0640",
+				Settings: []domain.PostgresSettingOperation{
+					{Name: "wal_level", After: "logical"}, // Mismatch against postcondition replica!
+					{Name: "archive_mode", After: "on"},
+					{Name: "archive_command", After: planner.GenerateArchiveCommand("main")},
 				},
 			},
 		},
@@ -203,28 +223,23 @@ func TestValidator_SettingsMismatchPostcondition_Rejected(t *testing.T) {
 }
 
 func TestValidator_SecretMaterialize_BindingsEnforced(t *testing.T) {
-	postcond := validPostcondition("main")
-	target := validTarget()
+	validFP := strings.Repeat("a", 64)
 
 	// Test 1: Only 1 binding instead of 2
-	doc1 := domain.PlanDocument{
-		SchemaVersion:         1,
-		TargetCluster:         target,
-		PostgresPostcondition: postcond,
-		Operations: []domain.Operation{
-			{
-				ID:       "mat_sec",
-				Kind:     domain.OpSecretMaterialize,
-				Category: domain.CategorySecrets,
-				Action:   domain.ActionAdd,
-				SecretMaterialize: &domain.SecretMaterializeOperation{
-					Path:        domain.ManagedSecretsFilePath,
-					Owner:       "root",
-					Group:       "postgres",
-					Permissions: "0640",
-					Bindings: []domain.SecretBinding{
-						{TargetKey: "repo1-s3-key", SourceEnv: "AWS_ACCESS_KEY_ID", SourceFingerprint: "hash1"},
-					},
+	doc1 := validDoc("main")
+	doc1.Operations = []domain.Operation{
+		{
+			ID:       "mat_sec",
+			Kind:     domain.OpSecretMaterialize,
+			Category: domain.CategorySecrets,
+			Action:   domain.ActionAdd,
+			SecretMaterialize: &domain.SecretMaterializeOperation{
+				Path:        domain.ManagedSecretsFilePath,
+				Owner:       "root",
+				Group:       "postgres",
+				Permissions: "0640",
+				Bindings: []domain.SecretBinding{
+					{TargetKey: "repo1-s3-key", SourceEnv: "AWS_ACCESS_KEY_ID", SourceFingerprint: validFP},
 				},
 			},
 		},
@@ -235,25 +250,21 @@ func TestValidator_SecretMaterialize_BindingsEnforced(t *testing.T) {
 	}
 
 	// Test 2: Unauthorized target key
-	doc2 := domain.PlanDocument{
-		SchemaVersion:         1,
-		TargetCluster:         target,
-		PostgresPostcondition: postcond,
-		Operations: []domain.Operation{
-			{
-				ID:       "mat_sec",
-				Kind:     domain.OpSecretMaterialize,
-				Category: domain.CategorySecrets,
-				Action:   domain.ActionAdd,
-				SecretMaterialize: &domain.SecretMaterializeOperation{
-					Path:        domain.ManagedSecretsFilePath,
-					Owner:       "root",
-					Group:       "postgres",
-					Permissions: "0640",
-					Bindings: []domain.SecretBinding{
-						{TargetKey: "repo1-s3-key", SourceEnv: "AWS_ACCESS_KEY_ID", SourceFingerprint: "hash1"},
-						{TargetKey: "evil-key", SourceEnv: "EVIL", SourceFingerprint: "hash2"},
-					},
+	doc2 := validDoc("main")
+	doc2.Operations = []domain.Operation{
+		{
+			ID:       "mat_sec",
+			Kind:     domain.OpSecretMaterialize,
+			Category: domain.CategorySecrets,
+			Action:   domain.ActionAdd,
+			SecretMaterialize: &domain.SecretMaterializeOperation{
+				Path:        domain.ManagedSecretsFilePath,
+				Owner:       "root",
+				Group:       "postgres",
+				Permissions: "0640",
+				Bindings: []domain.SecretBinding{
+					{TargetKey: "repo1-s3-key", SourceEnv: "AWS_ACCESS_KEY_ID", SourceFingerprint: validFP},
+					{TargetKey: "evil-key", SourceEnv: "AWS_SECRET_ACCESS_KEY", SourceFingerprint: validFP},
 				},
 			},
 		},
@@ -264,25 +275,21 @@ func TestValidator_SecretMaterialize_BindingsEnforced(t *testing.T) {
 	}
 
 	// Test 3: Duplicate target key
-	doc3 := domain.PlanDocument{
-		SchemaVersion:         1,
-		TargetCluster:         target,
-		PostgresPostcondition: postcond,
-		Operations: []domain.Operation{
-			{
-				ID:       "mat_sec",
-				Kind:     domain.OpSecretMaterialize,
-				Category: domain.CategorySecrets,
-				Action:   domain.ActionAdd,
-				SecretMaterialize: &domain.SecretMaterializeOperation{
-					Path:        domain.ManagedSecretsFilePath,
-					Owner:       "root",
-					Group:       "postgres",
-					Permissions: "0640",
-					Bindings: []domain.SecretBinding{
-						{TargetKey: "repo1-s3-key", SourceEnv: "AWS_ACCESS_KEY_ID", SourceFingerprint: "hash1"},
-						{TargetKey: "repo1-s3-key", SourceEnv: "AWS_SECRET_ACCESS_KEY", SourceFingerprint: "hash2"},
-					},
+	doc3 := validDoc("main")
+	doc3.Operations = []domain.Operation{
+		{
+			ID:       "mat_sec",
+			Kind:     domain.OpSecretMaterialize,
+			Category: domain.CategorySecrets,
+			Action:   domain.ActionAdd,
+			SecretMaterialize: &domain.SecretMaterializeOperation{
+				Path:        domain.ManagedSecretsFilePath,
+				Owner:       "root",
+				Group:       "postgres",
+				Permissions: "0640",
+				Bindings: []domain.SecretBinding{
+					{TargetKey: "repo1-s3-key", SourceEnv: "AWS_ACCESS_KEY_ID", SourceFingerprint: validFP},
+					{TargetKey: "repo1-s3-key", SourceEnv: "AWS_SECRET_ACCESS_KEY", SourceFingerprint: validFP},
 				},
 			},
 		},
@@ -293,25 +300,21 @@ func TestValidator_SecretMaterialize_BindingsEnforced(t *testing.T) {
 	}
 
 	// Test 4: Empty fingerprint
-	doc4 := domain.PlanDocument{
-		SchemaVersion:         1,
-		TargetCluster:         target,
-		PostgresPostcondition: postcond,
-		Operations: []domain.Operation{
-			{
-				ID:       "mat_sec",
-				Kind:     domain.OpSecretMaterialize,
-				Category: domain.CategorySecrets,
-				Action:   domain.ActionAdd,
-				SecretMaterialize: &domain.SecretMaterializeOperation{
-					Path:        domain.ManagedSecretsFilePath,
-					Owner:       "root",
-					Group:       "postgres",
-					Permissions: "0640",
-					Bindings: []domain.SecretBinding{
-						{TargetKey: "repo1-s3-key", SourceEnv: "AWS_ACCESS_KEY_ID", SourceFingerprint: "hash1"},
-						{TargetKey: "repo1-s3-key-secret", SourceEnv: "AWS_SECRET_ACCESS_KEY", SourceFingerprint: ""},
-					},
+	doc4 := validDoc("main")
+	doc4.Operations = []domain.Operation{
+		{
+			ID:       "mat_sec",
+			Kind:     domain.OpSecretMaterialize,
+			Category: domain.CategorySecrets,
+			Action:   domain.ActionAdd,
+			SecretMaterialize: &domain.SecretMaterializeOperation{
+				Path:        domain.ManagedSecretsFilePath,
+				Owner:       "root",
+				Group:       "postgres",
+				Permissions: "0640",
+				Bindings: []domain.SecretBinding{
+					{TargetKey: "repo1-s3-key", SourceEnv: "AWS_ACCESS_KEY_ID", SourceFingerprint: validFP},
+					{TargetKey: "repo1-s3-key-secret", SourceEnv: "AWS_SECRET_ACCESS_KEY", SourceFingerprint: ""},
 				},
 			},
 		},
@@ -319,6 +322,62 @@ func TestValidator_SecretMaterialize_BindingsEnforced(t *testing.T) {
 	err = executor.ValidatePlanDocument(doc4)
 	if err == nil {
 		t.Fatalf("expected error on empty fingerprint")
+	}
+
+	// Test 5: Forged SourceEnv (e.g. GITHUB_TOKEN)
+	doc5 := validDoc("main")
+	doc5.Operations = []domain.Operation{
+		{
+			ID:       "mat_sec",
+			Kind:     domain.OpSecretMaterialize,
+			Category: domain.CategorySecrets,
+			Action:   domain.ActionAdd,
+			SecretMaterialize: &domain.SecretMaterializeOperation{
+				Path:        domain.ManagedSecretsFilePath,
+				Owner:       "root",
+				Group:       "postgres",
+				Permissions: "0640",
+				Bindings: []domain.SecretBinding{
+					{TargetKey: "repo1-s3-key", SourceEnv: "GITHUB_TOKEN", SourceFingerprint: validFP},
+					{TargetKey: "repo1-s3-key-secret", SourceEnv: "AWS_SECRET_ACCESS_KEY", SourceFingerprint: validFP},
+				},
+			},
+		},
+	}
+	err = executor.ValidatePlanDocument(doc5)
+	if err == nil {
+		t.Fatalf("expected error on forged SourceEnv GITHUB_TOKEN")
+	}
+	if err.(*executor.ApplyError).Code != "plan_security_violation" {
+		t.Errorf("expected plan_security_violation, got: %v", err)
+	}
+
+	// Test 6: Invalid non-64-hex SHA-256 fingerprint
+	doc6 := validDoc("main")
+	doc6.Operations = []domain.Operation{
+		{
+			ID:       "mat_sec",
+			Kind:     domain.OpSecretMaterialize,
+			Category: domain.CategorySecrets,
+			Action:   domain.ActionAdd,
+			SecretMaterialize: &domain.SecretMaterializeOperation{
+				Path:        domain.ManagedSecretsFilePath,
+				Owner:       "root",
+				Group:       "postgres",
+				Permissions: "0640",
+				Bindings: []domain.SecretBinding{
+					{TargetKey: "repo1-s3-key", SourceEnv: "AWS_ACCESS_KEY_ID", SourceFingerprint: "not-a-hex-sha256"},
+					{TargetKey: "repo1-s3-key-secret", SourceEnv: "AWS_SECRET_ACCESS_KEY", SourceFingerprint: validFP},
+				},
+			},
+		},
+	}
+	err = executor.ValidatePlanDocument(doc6)
+	if err == nil {
+		t.Fatalf("expected error on invalid fingerprint")
+	}
+	if err.(*executor.ApplyError).Code != "plan_security_violation" {
+		t.Errorf("expected plan_security_violation, got: %v", err)
 	}
 }
 
@@ -346,35 +405,30 @@ func TestExecutor_RootExecutesRunuser(t *testing.T) {
 		Runner: runner,
 	}
 
-	target := validTarget()
-	postcond := validPostcondition("main")
-	op := domain.Operation{
-		ID:       "write_pg_conf",
-		Kind:     domain.OpPostgresConfigWrite,
-		Category: domain.CategoryPostgres,
-		Action:   domain.ActionAdd,
-		PostgresConfig: &domain.PostgresConfigOperation{
-			Path:         "/etc/postgresql/16/main/conf.d/99-pgsafe.conf",
-			Content:      planner.GeneratePostgresConf("main"),
-			Owner:        "root",
-			Group:        "postgres",
-			Permissions:  "0640",
-			MustNotExist: true,
-			Settings: []domain.PostgresSettingOperation{
-				{Name: "wal_level", After: "replica"},
-				{Name: "archive_mode", After: "on"},
-				{Name: "archive_command", After: planner.GenerateArchiveCommand("main")},
+	doc := validDoc("main")
+	doc.Operations = []domain.Operation{
+		{
+			ID:       "write_pg_conf",
+			Kind:     domain.OpPostgresConfigWrite,
+			Category: domain.CategoryPostgres,
+			Action:   domain.ActionAdd,
+			PostgresConfig: &domain.PostgresConfigOperation{
+				Path:         "/etc/postgresql/16/main/conf.d/99-pgsafe.conf",
+				Content:      planner.GeneratePostgresConf("main"),
+				Owner:        "root",
+				Group:        "postgres",
+				Permissions:  "0640",
+				MustNotExist: true,
+				Settings: []domain.PostgresSettingOperation{
+					{Name: "wal_level", After: "replica"},
+					{Name: "archive_mode", After: "on"},
+					{Name: "archive_command", After: planner.GenerateArchiveCommand("main")},
+				},
 			},
 		},
 	}
 
-	// In root environment, executeOperation should trigger runuser -u postgres
-	_, _ = execEngine.Execute(context.Background(), domain.PlanDocument{
-		SchemaVersion:         1,
-		TargetCluster:         target,
-		PostgresPostcondition: postcond,
-		Operations:            []domain.Operation{op},
-	}, executor.ExecuteOptions{})
+	_, _ = execEngine.Execute(context.Background(), doc, executor.ExecuteOptions{})
 
 	var foundRunuser bool
 	for _, cmd := range runner.commands {

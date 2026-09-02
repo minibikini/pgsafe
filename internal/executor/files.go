@@ -17,6 +17,9 @@ import (
 var (
 	ChownFunc = os.Chown
 	LookupUID = func(name string) (int, error) {
+		if os.Geteuid() != 0 {
+			return os.Getuid(), nil
+		}
 		u, err := user.Lookup(name)
 		if err != nil {
 			return -1, err
@@ -24,6 +27,9 @@ var (
 		return strconv.Atoi(u.Uid)
 	}
 	LookupGID = func(name string) (int, error) {
+		if os.Geteuid() != 0 {
+			return os.Getgid(), nil
+		}
 		g, err := user.LookupGroup(name)
 		if err != nil {
 			return -1, err

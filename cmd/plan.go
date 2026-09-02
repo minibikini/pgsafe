@@ -124,15 +124,17 @@ var planCmd = &cobra.Command{
 		}
 
 		doc := domain.PlanDocument{
-			SchemaVersion:   1,
-			ToolVersion:     version,
-			GeneratedAt:     time.Now().UTC(),
-			TargetCluster:   changes.TargetCluster,
-			CurrentStatus:   report.Status,
-			RequiresRestart:       changes.RequiresRestart,
-			RequiresReload:        changes.RequiresReload,
-			Operations:            changes.Operations,
-			PostgresPostcondition: changes.PostgresPostcondition,
+			SchemaVersion:           2,
+			ToolVersion:             version,
+			GeneratedAt:             time.Now().UTC(),
+			TargetCluster:           changes.TargetCluster,
+			CurrentStatus:           report.Status,
+			RequiresRestart:         changes.RequiresRestart,
+			RequiresReload:          changes.RequiresReload,
+			Operations:              changes.Operations,
+			PostgresPostcondition:   changes.PostgresPostcondition,
+			RepositoryPostcondition: changes.RepositoryPostcondition,
+			SchedulePostcondition:   changes.SchedulePostcondition,
 		}
 
 		if planJSON {

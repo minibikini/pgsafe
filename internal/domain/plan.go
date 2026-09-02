@@ -2,7 +2,7 @@ package domain
 
 import "time"
 
-const (
+var (
 	ManagedConfFilePath    = "/etc/pgbackrest/conf.d/pgsafe.conf"
 	ManagedSecretsFilePath = "/etc/pgbackrest/conf.d/pgsafe-secrets.conf"
 )
@@ -10,15 +10,17 @@ const (
 type OperationKind string
 
 const (
-	OpPackageInstall        OperationKind = "package.install"
-	OpPostgresConfigWrite   OperationKind = "postgres.config_write"
-	OpFileWrite             OperationKind = "file.write"
-	OpSecretMaterialize     OperationKind = "secret.materialize"
-	OpSecretRemove          OperationKind = "secret.remove"
-	OpStanzaCreate          OperationKind = "pgbackrest.stanza_create"
-	OpSystemdUnitWrite      OperationKind = "systemd.unit_write"
-	OpServiceRestart        OperationKind = "service.restart"
-	OpServiceReload         OperationKind = "service.reload"
+	OpPackageInstall         OperationKind = "package.install"
+	OpPostgresConfigWrite    OperationKind = "postgres.config_write"
+	OpFileWrite              OperationKind = "file.write"
+	OpSecretMaterialize      OperationKind = "secret.materialize"
+	OpSecretRemove           OperationKind = "secret.remove"
+	OpStanzaCreate           OperationKind = "pgbackrest.stanza_create"
+	OpSystemdUnitWrite       OperationKind = "systemd.unit_write"
+	OpSystemdDaemonReload    OperationKind = "systemd.daemon_reload"
+	OpSystemdUnitEnableStart OperationKind = "systemd.unit_enable_start"
+	OpServiceRestart         OperationKind = "service.restart"
+	OpServiceReload          OperationKind = "service.reload"
 )
 
 type OperationCategory string
@@ -49,6 +51,14 @@ const (
 	ApplyRestart   ApplyMode = "restart"
 )
 
+type FileState struct {
+	Exists      bool   `json:"exists"`
+	SHA256      string `json:"sha256,omitempty"`
+	Owner       string `json:"owner,omitempty"`
+	Group       string `json:"group,omitempty"`
+	Permissions string `json:"permissions,omitempty"`
+}
+
 type PackageOperation struct {
 	Name    string `json:"name"`
 	Manager string `json:"manager,omitempty"` // e.g. "apt"
@@ -70,6 +80,7 @@ type PostgresConfigOperation struct {
 	Permissions     string                     `json:"permissions"`
 	ExpectedHash    string                     `json:"expected_hash,omitempty"`
 	MustNotExist    bool                       `json:"must_not_exist,omitempty"`
+	Before          FileState                  `json:"before,omitempty"`
 	Settings        []PostgresSettingOperation `json:"settings"`
 	RequiresRestart bool                       `json:"requires_restart"`
 	RequiresReload  bool                       `json:"requires_reload"`
@@ -82,13 +93,14 @@ type SecretBinding struct {
 }
 
 type FileOperation struct {
-	Path         string `json:"path"`
-	Content      string `json:"content"`
-	Owner        string `json:"owner,omitempty"`
-	Group        string `json:"group,omitempty"`
-	Permissions  string `json:"permissions,omitempty"` // e.g. "0640"
-	ExpectedHash string `json:"expected_hash,omitempty"`
-	MustNotExist bool   `json:"must_not_exist,omitempty"`
+	Path         string    `json:"path"`
+	Content      string    `json:"content"`
+	Owner        string    `json:"owner,omitempty"`
+	Group        string    `json:"group,omitempty"`
+	Permissions  string    `json:"permissions,omitempty"` // e.g. "0640"
+	ExpectedHash string    `json:"expected_hash,omitempty"`
+	MustNotExist bool      `json:"must_not_exist,omitempty"`
+	Before       FileState `json:"before,omitempty"`
 }
 
 type SecretMaterializeOperation struct {
@@ -99,11 +111,13 @@ type SecretMaterializeOperation struct {
 	Bindings     []SecretBinding `json:"bindings"`
 	ExpectedHash string          `json:"expected_hash,omitempty"`
 	MustNotExist bool            `json:"must_not_exist,omitempty"`
+	Before       FileState       `json:"before,omitempty"`
 }
 
 type SecretRemoveOperation struct {
-	Path         string `json:"path"`
-	ExpectedHash string `json:"expected_hash,omitempty"`
+	Path         string    `json:"path"`
+	ExpectedHash string    `json:"expected_hash,omitempty"`
+	Before       FileState `json:"before,omitempty"`
 }
 
 type StanzaOperation struct {
@@ -112,14 +126,15 @@ type StanzaOperation struct {
 }
 
 type SystemdOperation struct {
-	UnitName     string `json:"unit_name"`
-	UnitType     string `json:"unit_type"` // "service" or "timer"
-	Content      string `json:"content,omitempty"`
-	OnCalendar   string `json:"on_calendar,omitempty"`
-	Enabled      bool   `json:"enabled"`
-	Active       bool   `json:"active"`
-	ExpectedHash string `json:"expected_hash,omitempty"`
-	MustNotExist bool   `json:"must_not_exist,omitempty"`
+	UnitName     string    `json:"unit_name"`
+	UnitType     string    `json:"unit_type,omitempty"` // "service" or "timer"
+	Content      string    `json:"content,omitempty"`
+	OnCalendar   string    `json:"on_calendar,omitempty"`
+	Enabled      bool      `json:"enabled,omitempty"`
+	Active       bool      `json:"active,omitempty"`
+	ExpectedHash string    `json:"expected_hash,omitempty"`
+	MustNotExist bool      `json:"must_not_exist,omitempty"`
+	Before       FileState `json:"before,omitempty"`
 }
 
 type ServiceOperation struct {
@@ -199,12 +214,13 @@ type ConfigState struct {
 
 type PostgresConfigState struct {
 	Exists          bool   `json:"exists"`
-	Path            string `json:"path"` // e.g. "/etc/postgresql/16/main/conf.d/99-pgsafe.conf"
-	Hash            string `json:"hash,omitempty"`
+	Path            string `json:"path"`
 	Content         string `json:"content,omitempty"`
+	Hash            string `json:"hash,omitempty"`
 	Owner           string `json:"owner,omitempty"`
 	Group           string `json:"group,omitempty"`
 	Permissions     string `json:"permissions,omitempty"`
+	IncludeDirFound bool   `json:"include_dir_found"`
 	InspectionError string `json:"inspection_error,omitempty"`
 }
 
@@ -222,7 +238,7 @@ type ResolvedSecretBinding struct {
 	SourceEnv         string `json:"source_env"`
 	TargetKey         string `json:"target_key"`
 	SourceFingerprint string `json:"source_fingerprint"` // sha256 of value (never plaintext)
-	MatchesExisting   bool   `json:"matches_existing"`    // true if value in existing file matches source env
+	MatchesExisting   bool   `json:"matches_existing"`   // true if value in existing file matches source env
 }
 
 type SecretSourceState struct {
@@ -235,10 +251,10 @@ type SecretSourceState struct {
 
 type UnitState struct {
 	Exists          bool   `json:"exists"`
+	Enabled         bool   `json:"enabled"`
+	Active          bool   `json:"active"`
 	Content         string `json:"content,omitempty"`
 	Hash            string `json:"hash,omitempty"`
-	Active          bool   `json:"active"`
-	Enabled         bool   `json:"enabled"`
 	InspectionError string `json:"inspection_error,omitempty"`
 }
 
@@ -264,20 +280,13 @@ type PlanningState struct {
 	Host     HostFacts `json:"host"`
 }
 
-type PlannedChanges struct {
-	TargetCluster         ClusterIdentifier      `json:"target_cluster"`
-	RequiresRestart       bool                   `json:"requires_restart"`
-	RequiresReload        bool                   `json:"requires_reload"`
-	Operations            []Operation            `json:"operations"`
-	PostgresPostcondition *PostgresPostcondition `json:"postgres_postcondition,omitempty"`
-}
-
 type ClusterIdentifier struct {
 	MajorVersion     int    `json:"major_version"`
 	SystemIdentifier string `json:"system_identifier"`
 	ClusterName      string `json:"cluster_name"`
 	ServiceUnit      string `json:"service_unit"`
 	SocketDirectory  string `json:"socket_directory,omitempty"`
+	DataDirectory    string `json:"data_directory,omitempty"`
 	Port             int    `json:"port"`
 	ClusterUser      string `json:"cluster_user"`
 }
@@ -293,14 +302,49 @@ type PostgresPostcondition struct {
 	Settings   []ExpectedSetting `json:"settings"`
 }
 
+type S3Postcondition struct {
+	Bucket   string     `json:"bucket"`
+	Region   string     `json:"region"`
+	Endpoint string     `json:"endpoint,omitempty"`
+	Prefix   string     `json:"prefix,omitempty"`
+	Auth     S3AuthType `json:"auth"`
+}
+
+type RepositoryPostcondition struct {
+	Stanza        string           `json:"stanza"`
+	Type          RepositoryType   `json:"type"`
+	PosixPath     string           `json:"posix_path,omitempty"`
+	S3            *S3Postcondition `json:"s3,omitempty"`
+	RetentionFull int              `json:"retention_full"`
+	RetentionDiff int              `json:"retention_diff"`
+}
+
+type SchedulePostcondition struct {
+	Stanza         string `json:"stanza"`
+	FullOnCalendar string `json:"full_on_calendar"`
+	DiffOnCalendar string `json:"diff_on_calendar"`
+}
+
+type PlannedChanges struct {
+	TargetCluster           ClusterIdentifier        `json:"target_cluster"`
+	RequiresRestart         bool                     `json:"requires_restart"`
+	RequiresReload          bool                     `json:"requires_reload"`
+	Operations              []Operation              `json:"operations"`
+	PostgresPostcondition   *PostgresPostcondition   `json:"postgres_postcondition,omitempty"`
+	RepositoryPostcondition *RepositoryPostcondition `json:"repository_postcondition,omitempty"`
+	SchedulePostcondition   *SchedulePostcondition   `json:"schedule_postcondition,omitempty"`
+}
+
 type PlanDocument struct {
-	SchemaVersion         int                    `json:"schema_version"`
-	ToolVersion           string                 `json:"tool_version"`
-	GeneratedAt           time.Time              `json:"generated_at"`
-	TargetCluster         ClusterIdentifier      `json:"target_cluster"`
-	CurrentStatus         RecoveryStatus         `json:"current_status"`
-	RequiresRestart       bool                   `json:"requires_restart"`
-	RequiresReload        bool                   `json:"requires_reload"`
-	Operations            []Operation            `json:"operations"`
-	PostgresPostcondition *PostgresPostcondition `json:"postgres_postcondition"`
+	SchemaVersion           int                      `json:"schema_version"`
+	ToolVersion             string                   `json:"tool_version"`
+	GeneratedAt             time.Time                `json:"generated_at"`
+	TargetCluster           ClusterIdentifier        `json:"target_cluster"`
+	CurrentStatus           RecoveryStatus           `json:"current_status"`
+	RequiresRestart         bool                     `json:"requires_restart"`
+	RequiresReload          bool                     `json:"requires_reload"`
+	Operations              []Operation              `json:"operations"`
+	PostgresPostcondition   *PostgresPostcondition   `json:"postgres_postcondition"`
+	RepositoryPostcondition *RepositoryPostcondition `json:"repository_postcondition"`
+	SchedulePostcondition   *SchedulePostcondition   `json:"schedule_postcondition"`
 }
