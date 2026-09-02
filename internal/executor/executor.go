@@ -2,8 +2,10 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -153,9 +155,10 @@ func (e *Executor) Execute(ctx context.Context, doc domain.PlanDocument, opts Ex
 		// Mutation begins
 		report.MutationStarted = true
 
-		opErr := e.executeOperation(ctx, op, envGetter)
+		opErr := e.executeOperation(ctx, op, doc.TargetCluster, envGetter)
 		if opErr != nil {
 			report.Status = ApplyStatusPartial
+			report.ConfigurationStatus = "diverged"
 			res := opResults[op.ID]
 			res.Status = OpStatusFailed
 			res.Error = opErr
@@ -194,44 +197,59 @@ func (e *Executor) Execute(ctx context.Context, doc domain.PlanDocument, opts Ex
 	}
 	report.Operations = resultsList
 
+	if report.Error != nil {
+		report.Status = ApplyStatusPartial
+		report.ConfigurationStatus = "diverged"
+		return report, report.Error
+	}
+
 	// 5. Post-apply discovery and convergence verification
 	postFacts, postErr := e.Discoverer.Discover(ctx)
-	if postErr == nil {
-		recReport := e.Evaluator.Evaluate(postFacts)
-		report.RecoveryStatus = recReport.Status
+	if postErr != nil {
+		report.Status = ApplyStatusPartial
+		report.ConfigurationStatus = "diverged"
+		report.Error = &ApplyError{
+			Code:    "discovery_failed",
+			Message: fmt.Sprintf("post-apply discovery failed: %v", postErr),
+		}
+		return report, report.Error
+	}
 
-		// Verify effective sourcefile ownership for all managed parameters
-		var hasPgConfOp bool
-		var pgConfPath string
-		for _, op := range doc.Operations {
-			if op.Kind == domain.OpPostgresConfigWrite && op.PostgresConfig != nil {
-				hasPgConfOp = true
-				pgConfPath = op.PostgresConfig.Path
-				break
+	eval := e.Evaluator
+	if eval == nil {
+		eval = health.NewEvaluator()
+	}
+	recReport := eval.Evaluate(postFacts)
+	report.RecoveryStatus = recReport.Status
+
+	// Verify exact 3 settings and their sourcefile ownership in 99-pgsafe.conf
+	expectedPgConfPath := fmt.Sprintf("/etc/postgresql/%d/%s/conf.d/99-pgsafe.conf", doc.TargetCluster.MajorVersion, doc.TargetCluster.ClusterName)
+	for _, name := range []string{"wal_level", "archive_mode", "archive_command"} {
+		src, ok := postFacts.Postgres.SettingSources[name]
+		if !ok {
+			report.Status = ApplyStatusPartial
+			report.ConfigurationStatus = "diverged"
+			report.Error = &ApplyError{
+				Code:    "postgres_config_verification_failed",
+				Message: fmt.Sprintf("post-apply verification failed: setting %s is missing from pg_settings", name),
 			}
+			return report, report.Error
 		}
 
-		if hasPgConfOp {
-			for name, src := range postFacts.Postgres.SettingSources {
-				if src.SourceFile != pgConfPath {
-					report.Status = ApplyStatusBlocked
-					report.Error = &ApplyError{
-						Code:    "postgres_setting_shadowed",
-						Message: fmt.Sprintf("effective setting %s is controlled by %s, not %s", name, src.SourceFile, pgConfPath),
-					}
-					return report, report.Error
-				}
+		if src.SourceFile != expectedPgConfPath {
+			report.Status = ApplyStatusPartial
+			report.ConfigurationStatus = "diverged"
+			report.Error = &ApplyError{
+				Code:    "postgres_setting_shadowed",
+				Message: fmt.Sprintf("effective setting %s is controlled by %q, not %q", name, src.SourceFile, expectedPgConfPath),
 			}
+			return report, report.Error
 		}
 	}
 
-	if report.Error == nil {
-		report.Status = ApplyStatusConverged
-		report.ConfigurationStatus = "converged"
-		return report, nil
-	}
-
-	return report, report.Error
+	report.Status = ApplyStatusConverged
+	report.ConfigurationStatus = "converged"
+	return report, nil
 }
 
 func (e *Executor) evaluatePrecondition(op domain.Operation) (PreconditionState, string) {
@@ -298,7 +316,7 @@ func (e *Executor) evaluatePrecondition(op domain.Operation) (PreconditionState,
 	}
 }
 
-func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, envGetter func(string) string) *ApplyError {
+func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, target domain.ClusterIdentifier, envGetter func(string) string) *ApplyError {
 	switch op.Kind {
 	case domain.OpPackageInstall:
 		res, err := e.Runner.Run(ctx, "apt-get", "install", "-y", "--no-install-recommends", op.Package.Name)
@@ -320,16 +338,36 @@ func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, en
 		}
 
 	case domain.OpPostgresConfigWrite:
-		if err := AtomicWriteFile(op.PostgresConfig.Path, op.PostgresConfig.Content, 0640, op.PostgresConfig.Owner, op.PostgresConfig.Group); err != nil {
+		targetPath := op.PostgresConfig.Path
+
+		// Safe Rollback: Capture previous file state
+		var prevExists bool
+		var prevContent []byte
+		var prevPerm os.FileMode = 0640
+
+		if st, statErr := os.Stat(targetPath); statErr == nil {
+			prevExists = true
+			prevPerm = st.Mode().Perm()
+			if data, readErr := os.ReadFile(targetPath); readErr == nil {
+				prevContent = data
+			}
+		}
+
+		if err := AtomicWriteFile(targetPath, op.PostgresConfig.Content, 0640, op.PostgresConfig.Owner, op.PostgresConfig.Group); err != nil {
 			return &ApplyError{
 				Code:    "postgres_config_write_failed",
-				Message: fmt.Sprintf("failed writing postgres config %s", op.PostgresConfig.Path),
+				Message: fmt.Sprintf("failed writing postgres config %s", targetPath),
 				Detail:  err.Error(),
 			}
 		}
 
-		if checkErr := e.verifyFileSettingsPreRestart(ctx, op.PostgresConfig.Path); checkErr != nil {
-			_ = os.Remove(op.PostgresConfig.Path)
+		if checkErr := e.verifyFileSettingsPreRestart(ctx, target, targetPath); checkErr != nil {
+			// Rollback to exact previous state
+			if prevExists {
+				_ = AtomicWriteFile(targetPath, string(prevContent), prevPerm, op.PostgresConfig.Owner, op.PostgresConfig.Group)
+			} else {
+				_ = os.Remove(targetPath)
+			}
 			return checkErr
 		}
 
@@ -468,58 +506,106 @@ func sortOperationsCanonical(ops []domain.Operation) []domain.Operation {
 	return sorted
 }
 
-func (e *Executor) verifyFileSettingsPreRestart(ctx context.Context, expectedPath string) *ApplyError {
-	connector := e.Connector
-	if connector == nil {
-		connector = postgres.DefaultConnector
-	}
-
-	connCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-
-	conn, err := connector(connCtx, "host=/var/run/postgresql user=postgres dbname=postgres sslmode=disable")
-	if err != nil {
-		// If PostgreSQL isn't running or socket is elsewhere, rely on post-restart verification
-		return nil
-	}
-	defer func() {
-		_ = conn.Close(ctx)
-	}()
-
-	rows, err := conn.Query(ctx, postgres.QueryFileSettings)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-
-	type fileSetting struct {
-		name       string
-		sourcefile string
-		errStr     string
-		seqno      int
-	}
-
-	latestPerParam := make(map[string]fileSetting)
-	for rows.Next() {
-		var fs fileSetting
-		if scanErr := rows.Scan(&fs.name, &fs.sourcefile, &fs.errStr, &fs.seqno); scanErr == nil {
-			latestPerParam[fs.name] = fs
+func (e *Executor) fetchFileSettings(ctx context.Context, target domain.ClusterIdentifier) ([]postgres.FileSettingEntry, error) {
+	// If custom Connector provided (e.g. unit tests with mock connector):
+	if e.Connector != nil {
+		connStr := fmt.Sprintf("host=%s port=%d user=%s dbname=postgres sslmode=disable", target.SocketDirectory, target.Port, target.ClusterUser)
+		connCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		conn, err := e.Connector(connCtx, connStr)
+		if err == nil && conn != nil {
+			defer func() {
+				_ = conn.Close(ctx)
+			}()
+			rows, qErr := conn.Query(ctx, postgres.QueryFileSettings)
+			if qErr != nil {
+				return nil, fmt.Errorf("QueryFileSettings failed: %w", qErr)
+			}
+			defer rows.Close()
+			var entries []postgres.FileSettingEntry
+			for rows.Next() {
+				var entry postgres.FileSettingEntry
+				if scanErr := rows.Scan(&entry.Name, &entry.SourceFile, &entry.Error, &entry.SeqNo, &entry.Applied); scanErr != nil {
+					return nil, fmt.Errorf("scan failed: %w", scanErr)
+				}
+				entries = append(entries, entry)
+			}
+			if err := rows.Err(); err != nil {
+				return nil, fmt.Errorf("rows iteration error: %w", err)
+			}
+			return entries, nil
 		}
 	}
 
-	for _, name := range []string{"wal_level", "archive_mode", "archive_command"} {
-		if fs, ok := latestPerParam[name]; ok {
-			if fs.errStr != "" {
-				return &ApplyError{
-					Code:    "postgres_setting_error",
-					Message: fmt.Sprintf("syntax error in PostgreSQL config %s for %s: %s", fs.sourcefile, fs.name, fs.errStr),
-				}
+	// If running as root on Linux with runner available, run privilege-separated helper
+	if os.Geteuid() == 0 && e.Runner != nil && target.SocketDirectory != "" && target.Port > 0 {
+		clusterUser := target.ClusterUser
+		if clusterUser == "" {
+			clusterUser = "postgres"
+		}
+		selfExe, err := os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("failed getting executable path: %w", err)
+		}
+		res, err := e.Runner.Run(ctx, "runuser", "-u", clusterUser, "--", selfExe, "__validate-file-settings", "--socket", target.SocketDirectory, "--port", strconv.Itoa(target.Port))
+		if err != nil || res.ExitCode != 0 {
+			errMsg := string(res.Stderr)
+			if errMsg == "" {
+				errMsg = string(res.Stdout)
 			}
-			if fs.sourcefile != expectedPath {
-				return &ApplyError{
-					Code:    "postgres_setting_shadowed",
-					Message: fmt.Sprintf("PostgreSQL setting %s is shadowed by %s (expected %s)", fs.name, fs.sourcefile, expectedPath),
-				}
+			return nil, fmt.Errorf("runuser validation helper failed (code %d): %s", res.ExitCode, errMsg)
+		}
+		var entries []postgres.FileSettingEntry
+		if err := json.Unmarshal(res.Stdout, &entries); err != nil {
+			return nil, fmt.Errorf("failed decoding validation helper output: %w", err)
+		}
+		return entries, nil
+	}
+
+	// Non-root direct execution with exact target
+	return postgres.FetchFileSettings(ctx, target.SocketDirectory, target.Port)
+}
+
+func (e *Executor) verifyFileSettingsPreRestart(ctx context.Context, target domain.ClusterIdentifier, expectedPath string) *ApplyError {
+	entries, err := e.fetchFileSettings(ctx, target)
+	if err != nil {
+		return &ApplyError{
+			Code:    "postgres_config_validation_failed",
+			Message: fmt.Sprintf("failed querying pg_file_settings before restart: %v", err),
+		}
+	}
+
+	// 1. Check for ANY syntax/configuration error across all configuration files
+	for _, entry := range entries {
+		if entry.Error != "" {
+			return &ApplyError{
+				Code:    "postgres_setting_error",
+				Message: fmt.Sprintf("syntax error in PostgreSQL configuration file %s (seqno %d): %s", entry.SourceFile, entry.SeqNo, entry.Error),
+			}
+		}
+	}
+
+	// 2. Track latest entry per managed setting by seqno
+	latestPerParam := make(map[string]postgres.FileSettingEntry)
+	for _, entry := range entries {
+		if entry.Name == "wal_level" || entry.Name == "archive_mode" || entry.Name == "archive_command" {
+			latestPerParam[entry.Name] = entry
+		}
+	}
+
+	// 3. Ensure ALL 3 managed settings are present and owned by expectedPath
+	for _, name := range []string{"wal_level", "archive_mode", "archive_command"} {
+		entry, ok := latestPerParam[name]
+		if !ok {
+			return &ApplyError{
+				Code:    "postgres_config_validation_failed",
+				Message: fmt.Sprintf("managed setting %s is missing from pg_file_settings", name),
+			}
+		}
+		if entry.SourceFile != expectedPath {
+			return &ApplyError{
+				Code:    "postgres_setting_shadowed",
+				Message: fmt.Sprintf("PostgreSQL setting %s is shadowed by %s (expected %s)", name, entry.SourceFile, expectedPath),
 			}
 		}
 	}

@@ -454,3 +454,41 @@ func (i *Inspector) isPostgresRunning(ctx context.Context) bool {
 
 	return false
 }
+
+func FetchFileSettings(ctx context.Context, socketDir string, port int) ([]FileSettingEntry, error) {
+	connStr := fmt.Sprintf("host=%s port=%d user=postgres dbname=postgres sslmode=disable", socketDir, port)
+	config, err := pgx.ParseConfig(connStr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse connection config: %w", err)
+	}
+	config.ConnectTimeout = 3 * time.Second
+
+	conn, err := pgx.ConnectConfig(ctx, config)
+	if err != nil {
+		return nil, fmt.Errorf("connection to target cluster failed: %w", err)
+	}
+	defer func() {
+		_ = conn.Close(ctx)
+	}()
+
+	rows, err := conn.Query(ctx, QueryFileSettings)
+	if err != nil {
+		return nil, fmt.Errorf("QueryFileSettings failed: %w", err)
+	}
+	defer rows.Close()
+
+	var entries []FileSettingEntry
+	for rows.Next() {
+		var e FileSettingEntry
+		if err := rows.Scan(&e.Name, &e.SourceFile, &e.Error, &e.SeqNo, &e.Applied); err != nil {
+			return nil, fmt.Errorf("scan file setting row failed: %w", err)
+		}
+		entries = append(entries, e)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("rows iteration error: %w", err)
+	}
+
+	return entries, nil
+}

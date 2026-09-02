@@ -5,9 +5,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/minibikini/pgsafe/internal/domain"
 	"github.com/minibikini/pgsafe/internal/exec"
 	"github.com/minibikini/pgsafe/internal/executor"
+	"github.com/minibikini/pgsafe/internal/postgres"
 )
 
 type fakeRunner struct {
@@ -265,3 +268,152 @@ func TestExecutor_CalculatePlanID_Deterministic(t *testing.T) {
 		t.Errorf("expected deterministic plan ID across identical operations, got %s != %s", id1, id2)
 	}
 }
+
+type mockRow struct {
+	err error
+}
+
+func (r mockRow) Scan(dest ...any) error {
+	return r.err
+}
+
+type mockConn struct {
+	entries []postgres.FileSettingEntry
+}
+
+func (m *mockConn) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return mockRow{err: pgx.ErrNoRows}
+}
+
+func (m *mockConn) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return &mockFileSettingsRows{entries: m.entries}, nil
+}
+
+func (m *mockConn) Close(ctx context.Context) error {
+	return nil
+}
+
+type mockFileSettingsRows struct {
+	entries []postgres.FileSettingEntry
+	idx     int
+}
+
+func (m *mockFileSettingsRows) Close()                                         {}
+func (m *mockFileSettingsRows) Err() error                                    { return nil }
+func (m *mockFileSettingsRows) CommandTag() pgconn.CommandTag                 { return pgconn.CommandTag{} }
+func (m *mockFileSettingsRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (m *mockFileSettingsRows) Values() ([]any, error)                        { return nil, nil }
+func (m *mockFileSettingsRows) RawValues() [][]byte                           { return nil }
+func (m *mockFileSettingsRows) Conn() *pgx.Conn                               { return nil }
+
+func (m *mockFileSettingsRows) Next() bool {
+	if m.idx < len(m.entries) {
+		m.idx++
+		return true
+	}
+	return false
+}
+
+func (m *mockFileSettingsRows) Scan(dest ...any) error {
+	e := m.entries[m.idx-1]
+	if len(dest) >= 5 {
+		if name, ok := dest[0].(*string); ok {
+			*name = e.Name
+		}
+		if sf, ok := dest[1].(*string); ok {
+			*sf = e.SourceFile
+		}
+		if errStr, ok := dest[2].(*string); ok {
+			*errStr = e.Error
+		}
+		if seqno, ok := dest[3].(*int); ok {
+			*seqno = e.SeqNo
+		}
+		if applied, ok := dest[4].(*bool); ok {
+			*applied = e.Applied
+		}
+	}
+	return nil
+}
+
+
+
+func TestExecutor_PostApplyVerification_Shadowed_FailsWithPartialStatus(t *testing.T) {
+	target := domain.ClusterIdentifier{
+		MajorVersion:     16,
+		ClusterName:      "main",
+		ServiceUnit:      "postgresql@16-main.service",
+		SystemIdentifier: "1234567890",
+		SocketDirectory:  "/var/run/postgresql",
+		Port:             5432,
+		ClusterUser:      "postgres",
+	}
+
+	expectedPgConfPath := "/etc/postgresql/16/main/conf.d/99-pgsafe.conf"
+	mockC := &mockConn{
+		entries: []postgres.FileSettingEntry{
+			{Name: "wal_level", SourceFile: expectedPgConfPath, SeqNo: 1, Applied: true},
+			{Name: "archive_mode", SourceFile: expectedPgConfPath, SeqNo: 2, Applied: true},
+			{Name: "archive_command", SourceFile: expectedPgConfPath, SeqNo: 3, Applied: true},
+		},
+	}
+
+	disc := &fakeDiscoverer{
+		facts: domain.Facts{
+			Postgres: domain.PostgresFacts{
+				Running:          true,
+				Inspectable:      true,
+				MajorVersion:     16,
+				ClusterName:      "main",
+				ServiceUnit:      "postgresql@16-main.service",
+				SystemIdentifier: "1234567890",
+				SettingSources: map[string]domain.SettingSourceFact{
+					"wal_level":       {Source: "configuration file", SourceFile: "/etc/postgresql/16/main/postgresql.auto.conf"}, // Shadowed by auto.conf!
+					"archive_mode":    {Source: "configuration file", SourceFile: expectedPgConfPath},
+					"archive_command": {Source: "configuration file", SourceFile: expectedPgConfPath},
+				},
+			},
+		},
+	}
+
+	execEngine := &executor.Executor{
+		Runner:     &fakeRunner{},
+		Discoverer: disc,
+		Connector: func(ctx context.Context, connString string) (postgres.Connection, error) {
+			return mockC, nil
+		},
+	}
+
+	doc := domain.PlanDocument{
+		SchemaVersion: 1,
+		TargetCluster: target,
+		Operations: []domain.Operation{
+			{
+				ID:       "install_pgbackrest",
+				Kind:     domain.OpPackageInstall,
+				Category: domain.CategoryPackages,
+				Action:   domain.ActionAdd,
+				Package: &domain.PackageOperation{
+					Name:    "pgbackrest",
+					Manager: "apt",
+				},
+			},
+		},
+	}
+
+	report, err := execEngine.Execute(context.Background(), doc, executor.ExecuteOptions{})
+	if err == nil {
+		t.Fatalf("expected error on post-apply shadowing")
+	}
+
+	if report.Status != executor.ApplyStatusPartial {
+		t.Errorf("expected status partial, got: %s", report.Status)
+	}
+	if report.ConfigurationStatus != "diverged" {
+		t.Errorf("expected configuration_status diverged, got: %s", report.ConfigurationStatus)
+	}
+	if report.Error == nil || report.Error.Code != "postgres_setting_shadowed" {
+		t.Errorf("expected postgres_setting_shadowed error, got: %+v", report.Error)
+	}
+}
+

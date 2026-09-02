@@ -230,7 +230,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		})
 	}
 
-	// 9. PostgreSQL Configuration Fragment (/etc/postgresql/<ver>/<cluster>/conf.d/99-pgsafe.conf) - root:postgres 0640
+	expectedPgConfPath := fmt.Sprintf("/etc/postgresql/%d/%s/conf.d/99-pgsafe.conf", pg.MajorVersion, pg.ClusterName)
 	expectedPgConf := GeneratePostgresConf(cfg.Stanza)
 	pgConfNeedsWrite := !state.Host.PostgresConfigState.Exists ||
 		strings.TrimSpace(state.Host.PostgresConfigState.Content) != strings.TrimSpace(expectedPgConf) ||
@@ -238,17 +238,27 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		state.Host.PostgresConfigState.Owner != "root" ||
 		state.Host.PostgresConfigState.Group != "postgres"
 
-	if wal.Level != "replica" && wal.Level != "logical" {
+	contentDiffers := !state.Host.PostgresConfigState.Exists ||
+		strings.TrimSpace(state.Host.PostgresConfigState.Content) != strings.TrimSpace(expectedPgConf)
+
+	// Determine if restart or reload is required:
+	// 1. Postmaster context parameters (wal_level, archive_mode):
+	// Must restart if value is not desired OR if effective ownership (sourcefile) is not yet 99-pgsafe.conf
+	walLevelSrc := pg.SettingSources["wal_level"].SourceFile
+	archiveModeSrc := pg.SettingSources["archive_mode"].SourceFile
+
+	if (wal.Level != "replica" && wal.Level != "logical") || (contentDiffers && walLevelSrc != expectedPgConfPath) {
 		needsRestart = true
 	}
-	if wal.ArchiveMode != "on" && wal.ArchiveMode != "always" {
+	if (wal.ArchiveMode != "on" && wal.ArchiveMode != "always") || (contentDiffers && archiveModeSrc != expectedPgConfPath) {
 		needsRestart = true
 	}
-	if wal.ArchiveCommand != expectedArchiveCmd {
+
+	// 2. SIGHUP context parameters (archive_command):
+	// Can reload if value or ownership is not yet desired, provided restart wasn't already triggered
+	archiveCmdSrc := pg.SettingSources["archive_command"].SourceFile
+	if wal.ArchiveCommand != expectedArchiveCmd || (contentDiffers && archiveCmdSrc != expectedPgConfPath) {
 		needsReload = true
-	}
-	if pgConfNeedsWrite {
-		needsRestart = true
 	}
 
 	if pgConfNeedsWrite {

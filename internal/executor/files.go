@@ -60,8 +60,10 @@ func AtomicWriteFile(path string, content string, perms os.FileMode, owner strin
 			}
 		}
 		if uid != -1 || gid != -1 {
-			if err := os.Chown(tmpPath, uid, gid); err != nil {
-				return fmt.Errorf("failed to chown %s to %s:%s: %w", tmpPath, owner, group, err)
+			if os.Geteuid() == 0 {
+				if err := os.Chown(tmpPath, uid, gid); err != nil {
+					return fmt.Errorf("failed to chown %s to %s:%s: %w", tmpPath, owner, group, err)
+				}
 			}
 		}
 	}

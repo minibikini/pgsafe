@@ -22,11 +22,20 @@ SELECT name, setting, source, COALESCE(sourcefile, ''), COALESCE(sourceline, 0)
 FROM pg_settings
 WHERE name IN ('wal_level', 'archive_mode', 'archive_command');`
 	QueryFileSettings = `
-SELECT name, COALESCE(sourcefile, ''), COALESCE(error, ''), seqno
+SELECT COALESCE(name, ''), COALESCE(sourcefile, ''), COALESCE(error, ''), seqno, applied
 FROM pg_file_settings
-WHERE name IN ('wal_level', 'archive_mode', 'archive_command')
+WHERE error IS NOT NULL
+   OR name IN ('wal_level', 'archive_mode', 'archive_command')
 ORDER BY seqno ASC;`
 )
+
+type FileSettingEntry struct {
+	Name       string `json:"name"`
+	SourceFile string `json:"source_file"`
+	Error      string `json:"error"`
+	SeqNo      int    `json:"seq_no"`
+	Applied    bool   `json:"applied"`
+}
 
 // ParseVersion extracts clean version string and integer major version.
 // E.g. "18.2 (Debian 18.2-1.pgdg120+1)" -> "18.2", 18
