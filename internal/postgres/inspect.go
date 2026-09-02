@@ -480,7 +480,7 @@ func FetchFileSettings(ctx context.Context, socketDir string, port int) ([]FileS
 	var entries []FileSettingEntry
 	for rows.Next() {
 		var e FileSettingEntry
-		if err := rows.Scan(&e.Name, &e.SourceFile, &e.Error, &e.SeqNo, &e.Applied); err != nil {
+		if err := rows.Scan(&e.Name, &e.Setting, &e.SourceFile, &e.Error, &e.SeqNo, &e.Applied); err != nil {
 			return nil, fmt.Errorf("scan file setting row failed: %w", err)
 		}
 		entries = append(entries, e)

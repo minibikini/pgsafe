@@ -316,20 +316,23 @@ func (m *mockFileSettingsRows) Next() bool {
 
 func (m *mockFileSettingsRows) Scan(dest ...any) error {
 	e := m.entries[m.idx-1]
-	if len(dest) >= 5 {
+	if len(dest) >= 6 {
 		if name, ok := dest[0].(*string); ok {
 			*name = e.Name
 		}
-		if sf, ok := dest[1].(*string); ok {
+		if set, ok := dest[1].(*string); ok {
+			*set = e.Setting
+		}
+		if sf, ok := dest[2].(*string); ok {
 			*sf = e.SourceFile
 		}
-		if errStr, ok := dest[2].(*string); ok {
+		if errStr, ok := dest[3].(*string); ok {
 			*errStr = e.Error
 		}
-		if seqno, ok := dest[3].(*int); ok {
+		if seqno, ok := dest[4].(*int); ok {
 			*seqno = e.SeqNo
 		}
-		if applied, ok := dest[4].(*bool); ok {
+		if applied, ok := dest[5].(*bool); ok {
 			*applied = e.Applied
 		}
 	}

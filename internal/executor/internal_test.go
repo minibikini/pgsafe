@@ -2,8 +2,10 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -11,6 +13,21 @@ import (
 	"github.com/minibikini/pgsafe/internal/domain"
 	"github.com/minibikini/pgsafe/internal/postgres"
 )
+
+func init() {
+	// For local and non-root unit tests, allow chown and mock lookups without error
+	if os.Geteuid() != 0 {
+		ChownFunc = func(path string, uid, gid int) error {
+			return nil
+		}
+		LookupUID = func(name string) (int, error) {
+			return 0, nil
+		}
+		LookupGID = func(name string) (int, error) {
+			return 0, nil
+		}
+	}
+}
 
 type internalMockConn struct {
 	entries []postgres.FileSettingEntry
@@ -51,20 +68,23 @@ func (m *internalMockRows) Next() bool {
 
 func (m *internalMockRows) Scan(dest ...any) error {
 	e := m.entries[m.idx-1]
-	if len(dest) >= 5 {
+	if len(dest) >= 6 {
 		if name, ok := dest[0].(*string); ok {
 			*name = e.Name
 		}
-		if sf, ok := dest[1].(*string); ok {
+		if set, ok := dest[1].(*string); ok {
+			*set = e.Setting
+		}
+		if sf, ok := dest[2].(*string); ok {
 			*sf = e.SourceFile
 		}
-		if errStr, ok := dest[2].(*string); ok {
+		if errStr, ok := dest[3].(*string); ok {
 			*errStr = e.Error
 		}
-		if seqno, ok := dest[3].(*int); ok {
+		if seqno, ok := dest[4].(*int); ok {
 			*seqno = e.SeqNo
 		}
-		if applied, ok := dest[4].(*bool); ok {
+		if applied, ok := dest[5].(*bool); ok {
 			*applied = e.Applied
 		}
 	}
@@ -85,6 +105,7 @@ func TestExecuteOperation_PostgresConfigWrite_SyntaxError_RollsBack(t *testing.T
 		entries: []postgres.FileSettingEntry{
 			{
 				Name:       "",
+				Setting:    "",
 				SourceFile: confPath,
 				Error:      "syntax error at or near 'BROKEN'",
 				SeqNo:      10,
@@ -121,6 +142,11 @@ func TestExecuteOperation_PostgresConfigWrite_SyntaxError_RollsBack(t *testing.T
 			Group:        "postgres",
 			Permissions:  "0640",
 			ExpectedHash: HashString(initialContent),
+			Settings: []domain.PostgresSettingOperation{
+				{Name: "wal_level", After: "replica"},
+				{Name: "archive_mode", After: "on"},
+				{Name: "archive_command", After: "test"},
+			},
 		},
 	}
 
@@ -149,9 +175,9 @@ func TestExecuteOperation_PostgresConfigWrite_Shadowed_RollsBack(t *testing.T) {
 
 	mockC := &internalMockConn{
 		entries: []postgres.FileSettingEntry{
-			{Name: "wal_level", SourceFile: confPath, SeqNo: 1, Applied: true},
-			{Name: "archive_mode", SourceFile: confPath, SeqNo: 2, Applied: true},
-			{Name: "archive_command", SourceFile: "/etc/postgresql/16/main/conf.d/zz-other.conf", SeqNo: 10, Applied: true}, // Shadowed!
+			{Name: "wal_level", Setting: "replica", SourceFile: confPath, SeqNo: 1, Applied: true},
+			{Name: "archive_mode", Setting: "on", SourceFile: confPath, SeqNo: 2, Applied: true},
+			{Name: "archive_command", Setting: "test", SourceFile: "/etc/postgresql/16/main/conf.d/zz-other.conf", SeqNo: 10, Applied: true}, // Shadowed!
 		},
 	}
 
@@ -183,6 +209,11 @@ func TestExecuteOperation_PostgresConfigWrite_Shadowed_RollsBack(t *testing.T) {
 			Group:        "postgres",
 			Permissions:  "0640",
 			MustNotExist: true,
+			Settings: []domain.PostgresSettingOperation{
+				{Name: "wal_level", After: "replica"},
+				{Name: "archive_mode", After: "on"},
+				{Name: "archive_command", After: "test"},
+			},
 		},
 	}
 
@@ -198,5 +229,196 @@ func TestExecuteOperation_PostgresConfigWrite_Shadowed_RollsBack(t *testing.T) {
 	// Verify safe rollback: freshly created file was removed!
 	if _, statErr := os.Stat(confPath); !os.IsNotExist(statErr) {
 		t.Errorf("expected candidate file to be removed on fresh rollback")
+	}
+}
+
+func TestExecuteOperation_PostgresConfigWrite_ValueMismatch_RollsBack(t *testing.T) {
+	tempDir := t.TempDir()
+	confPath := filepath.Join(tempDir, "99-pgsafe.conf")
+
+	// TOCTOU scenario: 99-pgsafe.conf was modified concurrently to wal_level='minimal'
+	mockC := &internalMockConn{
+		entries: []postgres.FileSettingEntry{
+			{Name: "wal_level", Setting: "minimal", SourceFile: confPath, SeqNo: 1, Applied: true}, // Mismatch!
+			{Name: "archive_mode", Setting: "on", SourceFile: confPath, SeqNo: 2, Applied: true},
+			{Name: "archive_command", Setting: "test", SourceFile: confPath, SeqNo: 3, Applied: true},
+		},
+	}
+
+	target := domain.ClusterIdentifier{
+		MajorVersion:     16,
+		ClusterName:      "main",
+		ServiceUnit:      "postgresql@16-main.service",
+		SystemIdentifier: "1234567890",
+		SocketDirectory:  tempDir,
+		Port:             5432,
+		ClusterUser:      "postgres",
+	}
+
+	execEngine := &Executor{
+		Connector: func(ctx context.Context, connString string) (postgres.Connection, error) {
+			return mockC, nil
+		},
+	}
+
+	op := domain.Operation{
+		ID:       "write_postgres_conf",
+		Kind:     domain.OpPostgresConfigWrite,
+		Category: domain.CategoryPostgres,
+		Action:   domain.ActionAdd,
+		PostgresConfig: &domain.PostgresConfigOperation{
+			Path:         confPath,
+			Content:      "wal_level = 'replica'\narchive_mode = 'on'\narchive_command = 'test'\n",
+			Owner:        "root",
+			Group:        "postgres",
+			Permissions:  "0640",
+			MustNotExist: true,
+			Settings: []domain.PostgresSettingOperation{
+				{Name: "wal_level", After: "replica"},
+				{Name: "archive_mode", After: "on"},
+				{Name: "archive_command", After: "test"},
+			},
+		},
+	}
+
+	appErr := execEngine.executeOperation(context.Background(), op, target, os.Getenv)
+	if appErr == nil {
+		t.Fatalf("expected error on value mismatch in pg_file_settings")
+	}
+
+	if appErr.Code != "postgres_setting_value_mismatch" {
+		t.Errorf("expected error code postgres_setting_value_mismatch, got: %s", appErr.Code)
+	}
+
+	// Verify safe rollback: candidate file was removed
+	if _, statErr := os.Stat(confPath); !os.IsNotExist(statErr) {
+		t.Errorf("expected candidate file to be removed on fresh rollback")
+	}
+}
+
+func TestExecuteOperation_PostgresConfigWrite_SnapshotFailure_AbortsWithoutMutation(t *testing.T) {
+	tempDir := t.TempDir()
+	// Target path is a directory, so ReadFile will fail
+	dirAsPath := filepath.Join(tempDir, "unreadable_dir")
+	if err := os.Mkdir(dirAsPath, 0755); err != nil {
+		t.Fatalf("failed setup: %v", err)
+	}
+
+	target := domain.ClusterIdentifier{
+		MajorVersion:     16,
+		ClusterName:      "main",
+		ServiceUnit:      "postgresql@16-main.service",
+		SystemIdentifier: "1234567890",
+		SocketDirectory:  tempDir,
+		Port:             5432,
+		ClusterUser:      "postgres",
+	}
+
+	execEngine := &Executor{}
+
+	op := domain.Operation{
+		ID:       "write_postgres_conf",
+		Kind:     domain.OpPostgresConfigWrite,
+		Category: domain.CategoryPostgres,
+		Action:   domain.ActionModify,
+		PostgresConfig: &domain.PostgresConfigOperation{
+			Path:         dirAsPath,
+			Content:      "wal_level = 'replica'\n",
+			Owner:        "root",
+			Group:        "postgres",
+			Permissions:  "0640",
+		},
+	}
+
+	appErr := execEngine.executeOperation(context.Background(), op, target, os.Getenv)
+	if appErr == nil {
+		t.Fatalf("expected error on snapshot failure")
+	}
+
+	if appErr.Code != "postgres_config_snapshot_failed" {
+		t.Errorf("expected error code postgres_config_snapshot_failed, got: %s", appErr.Code)
+	}
+
+	// Verify zero mutations: directory still exists undisturbed
+	st, err := os.Stat(dirAsPath)
+	if err != nil || !st.IsDir() {
+		t.Errorf("expected directory to remain undisturbed")
+	}
+}
+
+func TestExecuteOperation_PostgresConfigWrite_RollbackFailure_ReturnsFatalError(t *testing.T) {
+	tempDir := t.TempDir()
+	confPath := filepath.Join(tempDir, "99-pgsafe.conf")
+
+	initialContent := "# initial safe config\nwal_level = 'replica'\n"
+	if err := os.WriteFile(confPath, []byte(initialContent), 0640); err != nil {
+		t.Fatalf("failed setup: %v", err)
+	}
+
+	// Mock validation error
+	mockC := &internalMockConn{
+		entries: []postgres.FileSettingEntry{
+			{Name: "", SourceFile: confPath, Error: "syntax error", SeqNo: 1, Applied: false},
+		},
+	}
+
+	target := domain.ClusterIdentifier{
+		MajorVersion:     16,
+		ClusterName:      "main",
+		ServiceUnit:      "postgresql@16-main.service",
+		SystemIdentifier: "1234567890",
+		SocketDirectory:  tempDir,
+		Port:             5432,
+		ClusterUser:      "postgres",
+	}
+
+	// Intentionally make ChownFunc fail during restore to trigger rollback failure
+	origChown := ChownFunc
+	defer func() { ChownFunc = origChown }()
+
+	callCount := 0
+	ChownFunc = func(path string, uid, gid int) error {
+		callCount++
+		// First call is candidate write (succeed), second call is rollback restore (fail)
+		if callCount > 1 {
+			return errors.New("simulated I/O disk failure during rollback")
+		}
+		return nil
+	}
+
+	execEngine := &Executor{
+		Connector: func(ctx context.Context, connString string) (postgres.Connection, error) {
+			return mockC, nil
+		},
+	}
+
+	op := domain.Operation{
+		ID:       "write_postgres_conf",
+		Kind:     domain.OpPostgresConfigWrite,
+		Category: domain.CategoryPostgres,
+		Action:   domain.ActionModify,
+		PostgresConfig: &domain.PostgresConfigOperation{
+			Path:         confPath,
+			Content:      "wal_level = 'replica'\nBROKEN\n",
+			Owner:        "root",
+			Group:        "postgres",
+			Permissions:  "0640",
+			ExpectedHash: HashString(initialContent),
+			Settings: []domain.PostgresSettingOperation{
+				{Name: "wal_level", After: "replica"},
+			},
+		},
+	}
+
+	appErr := execEngine.executeOperation(context.Background(), op, target, os.Getenv)
+	if appErr == nil {
+		t.Fatalf("expected error on rollback failure")
+	}
+
+	if appErr.Code != "postgres_config_rollback_failed" {
+		t.Errorf("expected error code postgres_config_rollback_failed, got: %s", appErr.Code)
+	}
+	if !strings.Contains(appErr.Message, "simulated I/O disk failure") {
+		t.Errorf("expected rollback error details in message, got: %s", appErr.Message)
 	}
 }

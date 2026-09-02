@@ -22,7 +22,7 @@ SELECT name, setting, source, COALESCE(sourcefile, ''), COALESCE(sourceline, 0)
 FROM pg_settings
 WHERE name IN ('wal_level', 'archive_mode', 'archive_command');`
 	QueryFileSettings = `
-SELECT COALESCE(name, ''), COALESCE(sourcefile, ''), COALESCE(error, ''), seqno, applied
+SELECT COALESCE(name, ''), COALESCE(setting, ''), COALESCE(sourcefile, ''), COALESCE(error, ''), seqno, applied
 FROM pg_file_settings
 WHERE error IS NOT NULL
    OR name IN ('wal_level', 'archive_mode', 'archive_command')
@@ -31,6 +31,7 @@ ORDER BY seqno ASC;`
 
 type FileSettingEntry struct {
 	Name       string `json:"name"`
+	Setting    string `json:"setting"`
 	SourceFile string `json:"source_file"`
 	Error      string `json:"error"`
 	SeqNo      int    `json:"seq_no"`

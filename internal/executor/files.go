@@ -8,9 +8,98 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"syscall"
 )
 
+// ChownFunc and lookup functions allow injecting custom behavior for testing outside of root environments.
+var (
+	ChownFunc = os.Chown
+	LookupUID = func(name string) (int, error) {
+		u, err := user.Lookup(name)
+		if err != nil {
+			return -1, err
+		}
+		return strconv.Atoi(u.Uid)
+	}
+	LookupGID = func(name string) (int, error) {
+		g, err := user.LookupGroup(name)
+		if err != nil {
+			return -1, err
+		}
+		return strconv.Atoi(g.Gid)
+	}
+)
+
+type FileSnapshot struct {
+	Exists  bool
+	Content []byte
+	Mode    os.FileMode
+	UID     int
+	GID     int
+}
+
+func SnapshotFile(path string) (FileSnapshot, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return FileSnapshot{Exists: false, UID: -1, GID: -1}, nil
+		}
+		return FileSnapshot{}, fmt.Errorf("failed to stat file %s: %w", path, err)
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return FileSnapshot{}, fmt.Errorf("failed to read file %s: %w", path, err)
+	}
+
+	uid, gid := -1, -1
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+		uid = int(sys.Uid)
+		gid = int(sys.Gid)
+	}
+
+	return FileSnapshot{
+		Exists:  true,
+		Content: content,
+		Mode:    st.Mode(),
+		UID:     uid,
+		GID:     gid,
+	}, nil
+}
+
+func RestoreSnapshot(path string, snapshot FileSnapshot) error {
+	if !snapshot.Exists {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("failed to remove candidate file %s: %w", path, err)
+		}
+		return nil
+	}
+
+	return AtomicWriteFileRaw(path, string(snapshot.Content), snapshot.Mode.Perm(), snapshot.UID, snapshot.GID)
+}
+
 func AtomicWriteFile(path string, content string, perms os.FileMode, owner string, group string) error {
+	uid := -1
+	gid := -1
+	if owner != "" {
+		parsedUID, err := LookupUID(owner)
+		if err != nil {
+			return fmt.Errorf("failed looking up owner %s: %w", owner, err)
+		}
+		uid = parsedUID
+	}
+	if group != "" {
+		parsedGID, err := LookupGID(group)
+		if err != nil {
+			return fmt.Errorf("failed looking up group %s: %w", group, err)
+		}
+		gid = parsedGID
+	}
+
+	return AtomicWriteFileRaw(path, content, perms, uid, gid)
+}
+
+func AtomicWriteFileRaw(path string, content string, perms os.FileMode, uid int, gid int) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("failed to create parent directory %s: %w", dir, err)
@@ -42,29 +131,9 @@ func AtomicWriteFile(path string, content string, perms os.FileMode, owner strin
 		return fmt.Errorf("failed to chmod %s to %v: %w", tmpPath, perms, err)
 	}
 
-	if owner != "" || group != "" {
-		uid := -1
-		gid := -1
-		if owner != "" {
-			if u, err := user.Lookup(owner); err == nil {
-				if parsedUID, err := strconv.Atoi(u.Uid); err == nil {
-					uid = parsedUID
-				}
-			}
-		}
-		if group != "" {
-			if g, err := user.LookupGroup(group); err == nil {
-				if parsedGID, err := strconv.Atoi(g.Gid); err == nil {
-					gid = parsedGID
-				}
-			}
-		}
-		if uid != -1 || gid != -1 {
-			if os.Geteuid() == 0 {
-				if err := os.Chown(tmpPath, uid, gid); err != nil {
-					return fmt.Errorf("failed to chown %s to %s:%s: %w", tmpPath, owner, group, err)
-				}
-			}
+	if uid != -1 || gid != -1 {
+		if err := ChownFunc(tmpPath, uid, gid); err != nil {
+			return fmt.Errorf("failed to chown %s to uid %d gid %d: %w", tmpPath, uid, gid, err)
 		}
 	}
 

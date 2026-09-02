@@ -224,6 +224,20 @@ func (e *Executor) Execute(ctx context.Context, doc domain.PlanDocument, opts Ex
 
 	// Verify exact 3 settings and their sourcefile ownership in 99-pgsafe.conf
 	expectedPgConfPath := fmt.Sprintf("/etc/postgresql/%d/%s/conf.d/99-pgsafe.conf", doc.TargetCluster.MajorVersion, doc.TargetCluster.ClusterName)
+
+	expectedValues := map[string]string{
+		"wal_level":       "replica",
+		"archive_mode":    "on",
+		"archive_command": fmt.Sprintf("pgbackrest --stanza=%s archive-push %%p", doc.TargetCluster.ClusterName),
+	}
+	for _, op := range doc.Operations {
+		if op.Kind == domain.OpPostgresConfigWrite && op.PostgresConfig != nil {
+			for _, s := range op.PostgresConfig.Settings {
+				expectedValues[s.Name] = strings.Trim(strings.TrimSpace(s.After), "'\"")
+			}
+		}
+	}
+
 	for _, name := range []string{"wal_level", "archive_mode", "archive_command"} {
 		src, ok := postFacts.Postgres.SettingSources[name]
 		if !ok {
@@ -244,6 +258,42 @@ func (e *Executor) Execute(ctx context.Context, doc domain.PlanDocument, opts Ex
 				Message: fmt.Sprintf("effective setting %s is controlled by %q, not %q", name, src.SourceFile, expectedPgConfPath),
 			}
 			return report, report.Error
+		}
+
+		// Exact effective value verification
+		expVal := expectedValues[name]
+		actualVal := strings.Trim(strings.TrimSpace(src.Value), "'\"")
+		switch name {
+		case "wal_level":
+			if actualVal != "replica" && actualVal != "logical" {
+				report.Status = ApplyStatusPartial
+				report.ConfigurationStatus = "diverged"
+				report.Error = &ApplyError{
+					Code:    "postgres_setting_value_mismatch",
+					Message: fmt.Sprintf("effective setting wal_level is %q, expected replica or logical", actualVal),
+				}
+				return report, report.Error
+			}
+		case "archive_mode":
+			if actualVal != "on" && actualVal != "always" {
+				report.Status = ApplyStatusPartial
+				report.ConfigurationStatus = "diverged"
+				report.Error = &ApplyError{
+					Code:    "postgres_setting_value_mismatch",
+					Message: fmt.Sprintf("effective setting archive_mode is %q, expected on or always", actualVal),
+				}
+				return report, report.Error
+			}
+		case "archive_command":
+			if actualVal != expVal {
+				report.Status = ApplyStatusPartial
+				report.ConfigurationStatus = "diverged"
+				report.Error = &ApplyError{
+					Code:    "postgres_setting_value_mismatch",
+					Message: fmt.Sprintf("effective setting archive_command is %q, expected %q", actualVal, expVal),
+				}
+				return report, report.Error
+			}
 		}
 	}
 
@@ -340,16 +390,12 @@ func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, ta
 	case domain.OpPostgresConfigWrite:
 		targetPath := op.PostgresConfig.Path
 
-		// Safe Rollback: Capture previous file state
-		var prevExists bool
-		var prevContent []byte
-		var prevPerm os.FileMode = 0640
-
-		if st, statErr := os.Stat(targetPath); statErr == nil {
-			prevExists = true
-			prevPerm = st.Mode().Perm()
-			if data, readErr := os.ReadFile(targetPath); readErr == nil {
-				prevContent = data
+		// Safe Rollback: Capture exact previous file state before ANY mutation
+		snapshot, snapErr := SnapshotFile(targetPath)
+		if snapErr != nil {
+			return &ApplyError{
+				Code:    "postgres_config_snapshot_failed",
+				Message: fmt.Sprintf("failed snapshotting %s before mutation: %v", targetPath, snapErr),
 			}
 		}
 
@@ -361,12 +407,14 @@ func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, ta
 			}
 		}
 
-		if checkErr := e.verifyFileSettingsPreRestart(ctx, target, targetPath); checkErr != nil {
-			// Rollback to exact previous state
-			if prevExists {
-				_ = AtomicWriteFile(targetPath, string(prevContent), prevPerm, op.PostgresConfig.Owner, op.PostgresConfig.Group)
-			} else {
-				_ = os.Remove(targetPath)
+		if checkErr := e.verifyFileSettingsPreRestart(ctx, target, op.PostgresConfig); checkErr != nil {
+			// Rollback to exact previous state (bytes, perms, UID, GID)
+			if restoreErr := RestoreSnapshot(targetPath, snapshot); restoreErr != nil {
+				return &ApplyError{
+					Code:    "postgres_config_rollback_failed",
+					Message: fmt.Sprintf("validation failed (%s: %s) AND rollback failed: %v", checkErr.Code, checkErr.Message, restoreErr),
+					Detail:  restoreErr.Error(),
+				}
 			}
 			return checkErr
 		}
@@ -525,7 +573,7 @@ func (e *Executor) fetchFileSettings(ctx context.Context, target domain.ClusterI
 			var entries []postgres.FileSettingEntry
 			for rows.Next() {
 				var entry postgres.FileSettingEntry
-				if scanErr := rows.Scan(&entry.Name, &entry.SourceFile, &entry.Error, &entry.SeqNo, &entry.Applied); scanErr != nil {
+				if scanErr := rows.Scan(&entry.Name, &entry.Setting, &entry.SourceFile, &entry.Error, &entry.SeqNo, &entry.Applied); scanErr != nil {
 					return nil, fmt.Errorf("scan failed: %w", scanErr)
 				}
 				entries = append(entries, entry)
@@ -566,7 +614,8 @@ func (e *Executor) fetchFileSettings(ctx context.Context, target domain.ClusterI
 	return postgres.FetchFileSettings(ctx, target.SocketDirectory, target.Port)
 }
 
-func (e *Executor) verifyFileSettingsPreRestart(ctx context.Context, target domain.ClusterIdentifier, expectedPath string) *ApplyError {
+func (e *Executor) verifyFileSettingsPreRestart(ctx context.Context, target domain.ClusterIdentifier, cfg *domain.PostgresConfigOperation) *ApplyError {
+	expectedPath := cfg.Path
 	entries, err := e.fetchFileSettings(ctx, target)
 	if err != nil {
 		return &ApplyError{
@@ -593,7 +642,12 @@ func (e *Executor) verifyFileSettingsPreRestart(ctx context.Context, target doma
 		}
 	}
 
-	// 3. Ensure ALL 3 managed settings are present and owned by expectedPath
+	// 3. Ensure ALL 3 managed settings are present, owned by expectedPath, and have exact desired parsed values
+	expectedValues := make(map[string]string)
+	for _, s := range cfg.Settings {
+		expectedValues[s.Name] = strings.Trim(strings.TrimSpace(s.After), "'\"")
+	}
+
 	for _, name := range []string{"wal_level", "archive_mode", "archive_command"} {
 		entry, ok := latestPerParam[name]
 		if !ok {
@@ -606,6 +660,16 @@ func (e *Executor) verifyFileSettingsPreRestart(ctx context.Context, target doma
 			return &ApplyError{
 				Code:    "postgres_setting_shadowed",
 				Message: fmt.Sprintf("PostgreSQL setting %s is shadowed by %s (expected %s)", name, entry.SourceFile, expectedPath),
+			}
+		}
+
+		if expVal, hasExp := expectedValues[name]; hasExp {
+			parsedVal := strings.Trim(strings.TrimSpace(entry.Setting), "'\"")
+			if parsedVal != expVal {
+				return &ApplyError{
+					Code:    "postgres_setting_value_mismatch",
+					Message: fmt.Sprintf("setting %s has parsed value %q in pg_file_settings, expected %q", name, parsedVal, expVal),
+				}
 			}
 		}
 	}
