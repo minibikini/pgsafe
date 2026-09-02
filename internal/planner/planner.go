@@ -247,6 +247,9 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 	if wal.ArchiveCommand != expectedArchiveCmd {
 		needsReload = true
 	}
+	if pgConfNeedsWrite {
+		needsRestart = true
+	}
 
 	if pgConfNeedsWrite {
 		action := domain.ActionAdd

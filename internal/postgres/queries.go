@@ -21,6 +21,11 @@ const (
 SELECT name, setting, source, COALESCE(sourcefile, ''), COALESCE(sourceline, 0)
 FROM pg_settings
 WHERE name IN ('wal_level', 'archive_mode', 'archive_command');`
+	QueryFileSettings = `
+SELECT name, COALESCE(sourcefile, ''), COALESCE(error, ''), seqno
+FROM pg_file_settings
+WHERE name IN ('wal_level', 'archive_mode', 'archive_command')
+ORDER BY seqno ASC;`
 )
 
 // ParseVersion extracts clean version string and integer major version.

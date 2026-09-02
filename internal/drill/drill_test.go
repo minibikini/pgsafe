@@ -94,6 +94,10 @@ func (m *mockConn) QueryRow(ctx context.Context, sql string, args ...any) pgx.Ro
 	return mockRow{err: pgx.ErrNoRows}
 }
 
+func (m *mockConn) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return nil, pgx.ErrNoRows
+}
+
 func (m *mockConn) Close(ctx context.Context) error {
 	return nil
 }

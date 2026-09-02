@@ -11,6 +11,7 @@ import (
 	"github.com/minibikini/pgsafe/internal/domain"
 	"github.com/minibikini/pgsafe/internal/exec"
 	"github.com/minibikini/pgsafe/internal/health"
+	"github.com/minibikini/pgsafe/internal/postgres"
 )
 
 type ExecuteOptions struct {
@@ -21,6 +22,7 @@ type Executor struct {
 	Runner     exec.CommandRunner
 	Discoverer discovery.Discoverer
 	Evaluator  health.Evaluator
+	Connector  postgres.Connector
 	EnvGetter  func(string) string
 }
 
@@ -29,6 +31,7 @@ func NewExecutor(runner exec.CommandRunner) *Executor {
 		Runner:     runner,
 		Discoverer: discovery.NewDiscoverer(runner),
 		Evaluator:  health.DefaultEvaluator{},
+		Connector:  postgres.DefaultConnector,
 		EnvGetter:  os.Getenv,
 	}
 }
@@ -196,6 +199,30 @@ func (e *Executor) Execute(ctx context.Context, doc domain.PlanDocument, opts Ex
 	if postErr == nil {
 		recReport := e.Evaluator.Evaluate(postFacts)
 		report.RecoveryStatus = recReport.Status
+
+		// Verify effective sourcefile ownership for all managed parameters
+		var hasPgConfOp bool
+		var pgConfPath string
+		for _, op := range doc.Operations {
+			if op.Kind == domain.OpPostgresConfigWrite && op.PostgresConfig != nil {
+				hasPgConfOp = true
+				pgConfPath = op.PostgresConfig.Path
+				break
+			}
+		}
+
+		if hasPgConfOp {
+			for name, src := range postFacts.Postgres.SettingSources {
+				if src.SourceFile != pgConfPath {
+					report.Status = ApplyStatusBlocked
+					report.Error = &ApplyError{
+						Code:    "postgres_setting_shadowed",
+						Message: fmt.Sprintf("effective setting %s is controlled by %s, not %s", name, src.SourceFile, pgConfPath),
+					}
+					return report, report.Error
+				}
+			}
+		}
 	}
 
 	if report.Error == nil {
@@ -299,6 +326,11 @@ func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, en
 				Message: fmt.Sprintf("failed writing postgres config %s", op.PostgresConfig.Path),
 				Detail:  err.Error(),
 			}
+		}
+
+		if checkErr := e.verifyFileSettingsPreRestart(ctx, op.PostgresConfig.Path); checkErr != nil {
+			_ = os.Remove(op.PostgresConfig.Path)
+			return checkErr
 		}
 
 	case domain.OpSecretMaterialize:
@@ -434,4 +466,63 @@ func sortOperationsCanonical(ops []domain.Operation) []domain.Operation {
 	}
 
 	return sorted
+}
+
+func (e *Executor) verifyFileSettingsPreRestart(ctx context.Context, expectedPath string) *ApplyError {
+	connector := e.Connector
+	if connector == nil {
+		connector = postgres.DefaultConnector
+	}
+
+	connCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	conn, err := connector(connCtx, "host=/var/run/postgresql user=postgres dbname=postgres sslmode=disable")
+	if err != nil {
+		// If PostgreSQL isn't running or socket is elsewhere, rely on post-restart verification
+		return nil
+	}
+	defer func() {
+		_ = conn.Close(ctx)
+	}()
+
+	rows, err := conn.Query(ctx, postgres.QueryFileSettings)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	type fileSetting struct {
+		name       string
+		sourcefile string
+		errStr     string
+		seqno      int
+	}
+
+	latestPerParam := make(map[string]fileSetting)
+	for rows.Next() {
+		var fs fileSetting
+		if scanErr := rows.Scan(&fs.name, &fs.sourcefile, &fs.errStr, &fs.seqno); scanErr == nil {
+			latestPerParam[fs.name] = fs
+		}
+	}
+
+	for _, name := range []string{"wal_level", "archive_mode", "archive_command"} {
+		if fs, ok := latestPerParam[name]; ok {
+			if fs.errStr != "" {
+				return &ApplyError{
+					Code:    "postgres_setting_error",
+					Message: fmt.Sprintf("syntax error in PostgreSQL config %s for %s: %s", fs.sourcefile, fs.name, fs.errStr),
+				}
+			}
+			if fs.sourcefile != expectedPath {
+				return &ApplyError{
+					Code:    "postgres_setting_shadowed",
+					Message: fmt.Sprintf("PostgreSQL setting %s is shadowed by %s (expected %s)", fs.name, fs.sourcefile, expectedPath),
+				}
+			}
+		}
+	}
+
+	return nil
 }
