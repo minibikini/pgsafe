@@ -71,6 +71,9 @@ type BackupFacts struct {
 	Type      string    `json:"type"`
 	StartedAt time.Time `json:"started_at"`
 	StoppedAt time.Time `json:"stopped_at"`
+	LSNStart  string    `json:"lsn_start,omitempty"`
+	LSNStop   string    `json:"lsn_stop,omitempty"`
+	SizeBytes int64     `json:"size_bytes,omitempty"`
 }
 
 type RecoveryFacts struct {

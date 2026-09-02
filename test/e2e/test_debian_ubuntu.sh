@@ -28,6 +28,9 @@ cleanup() {
     sudo -u postgres /usr/lib/postgresql/16/bin/pg_ctl -D "$DUMMY_CLUSTER" stop -m immediate 2>/dev/null || true
     sudo rm -f "$DUMMY_SOCK"
     sudo rm -rf "$DUMMY_CLUSTER"
+    sudo systemctl stop pgsafe-backup-full.timer pgsafe-backup-diff.timer pgsafe-backup-full.service pgsafe-backup-diff.service 2>/dev/null || true
+    sudo rm -f /etc/systemd/system/pgsafe-backup-* /etc/postgresql/16/main/conf.d/99-pgsafe.conf /etc/pgbackrest/conf.d/pgsafe*
+    sudo systemctl daemon-reload
 }
 trap cleanup EXIT
 
@@ -41,8 +44,10 @@ json_val() {
 # Phase 1: Fresh unconfigured PostgreSQL with peer auth
 # -------------------------------------------------------------
 echo "[Phase 1] Testing unconfigured state & peer-auth inspection as root..."
-sudo rm -f /etc/pgbackrest.conf /etc/postgresql/16/main/conf.d/archive.conf /etc/postgresql/16/main/conf.d/99-pgsafe.conf /etc/pgbackrest/conf.d/pgsafe.conf /etc/pgbackrest/conf.d/pgsafe-secrets.conf
+sudo systemctl stop pgsafe-backup-full.timer pgsafe-backup-diff.timer pgsafe-backup-full.service pgsafe-backup-diff.service 2>/dev/null || true
+sudo rm -f /etc/systemd/system/pgsafe-backup-* /etc/pgbackrest.conf /etc/postgresql/16/main/conf.d/archive.conf /etc/postgresql/16/main/conf.d/99-pgsafe.conf /etc/pgbackrest/conf.d/pgsafe.conf /etc/pgbackrest/conf.d/pgsafe-secrets.conf
 sudo rm -rf /var/lib/pgbackrest
+sudo systemctl daemon-reload
 sudo systemctl restart postgresql
 
 set +e
@@ -538,8 +543,94 @@ if [[ "$p6_replan_ops_count" -ne 0 ]]; then
 fi
 echo "✓ Phase 6.5 passed: post-apply re-plan verified ZERO operations (exact configuration convergence)."
 
-sudo rm -f /tmp/posix_plan.json
+# -------------------------------------------------------------
+# Phase 7: pgsafe backup Live Execution & Status Transition
+# -------------------------------------------------------------
+echo "[Phase 7] Testing pgsafe backup execution and recovery status transition to DEGRADED..."
+
+# 7.1 Execute real full backup on converged cluster
+set +e
+p7_backup_json=$(sudo "$PGSAFE_BIN" backup --type=full --json)
+p7_backup_exit=$?
+set -e
+
+if [[ $p7_backup_exit -ne 1 ]]; then
+    echo "FAILED [Phase 7.1]: expected exit 1 (DEGRADED status) on successful backup without drill, got $p7_backup_exit: $p7_backup_json"
+    exit 1
+fi
+
+p7_backup_status=$(json_val "$p7_backup_json" '.status')
+p7_backup_type=$(json_val "$p7_backup_json" '.type')
+p7_backup_label=$(json_val "$p7_backup_json" '.label')
+p7_backup_lsn_start=$(json_val "$p7_backup_json" '.lsn_start')
+p7_backup_rec_status=$(json_val "$p7_backup_json" '.recovery_status')
+
+if [[ "$p7_backup_status" != "success" ]]; then
+    echo "FAILED [Phase 7.1]: expected status 'success', got '$p7_backup_status'"
+    exit 1
+fi
+if [[ "$p7_backup_type" != "full" ]]; then
+    echo "FAILED [Phase 7.1]: expected type 'full', got '$p7_backup_type'"
+    exit 1
+fi
+if [[ -z "$p7_backup_label" || "$p7_backup_label" == "null" ]]; then
+    echo "FAILED [Phase 7.1]: backup label is missing"
+    exit 1
+fi
+if [[ -z "$p7_backup_lsn_start" || "$p7_backup_lsn_start" == "null" ]]; then
+    echo "FAILED [Phase 7.1]: LSN start is missing"
+    exit 1
+fi
+if [[ "$p7_backup_rec_status" != "degraded" ]]; then
+    echo "FAILED [Phase 7.1]: expected recovery_status 'degraded', got '$p7_backup_rec_status'"
+    exit 1
+fi
+
+echo "✓ Phase 7.1 passed: full backup created successfully (label=$p7_backup_label, lsn_start=$p7_backup_lsn_start, recovery=degraded)."
+
+# 7.2 Verify doctor reports DEGRADED and acknowledges the new backup
+set +e
+p7_doc_json=$(sudo "$PGSAFE_BIN" doctor --json)
+p7_doc_exit=$?
+set -e
+
+if [[ $p7_doc_exit -ne 1 ]]; then
+    echo "FAILED [Phase 7.2]: expected doctor exit 1 (DEGRADED), got $p7_doc_exit"
+    exit 1
+fi
+
+p7_doc_status=$(json_val "$p7_doc_json" '.status')
+p7_doc_backups_count=$(json_val "$p7_doc_json" '.facts.pgbackrest.backups | length')
+
+if [[ "$p7_doc_status" != "degraded" || "$p7_doc_backups_count" -lt 1 ]]; then
+    echo "FAILED [Phase 7.2]: doctor did not transition to DEGRADED with backups: status=$p7_doc_status backups=$p7_doc_backups_count"
+    exit 1
+fi
+
+echo "✓ Phase 7.2 passed: pgsafe doctor confirmed status=degraded with $p7_doc_backups_count backups."
+
+# 7.3 Execute incremental backup
+set +e
+p7_incr_json=$(sudo "$PGSAFE_BIN" backup --type=incr --json)
+p7_incr_exit=$?
+set -e
+
+if [[ $p7_incr_exit -ne 1 ]]; then
+    echo "FAILED [Phase 7.3]: expected exit 1 on incremental backup, got $p7_incr_exit: $p7_incr_json"
+    exit 1
+fi
+
+p7_incr_status=$(json_val "$p7_incr_json" '.status')
+p7_incr_type=$(json_val "$p7_incr_json" '.type')
+p7_incr_label=$(json_val "$p7_incr_json" '.label')
+
+if [[ "$p7_incr_status" != "success" || "$p7_incr_type" != "incr" ]]; then
+    echo "FAILED [Phase 7.3]: incremental backup failed: status=$p7_incr_status type=$p7_incr_type"
+    exit 1
+fi
+
+echo "✓ Phase 7.3 passed: incremental backup created successfully (label=$p7_incr_label)."
 
 echo "================================================================="
-echo "ALL E2E SCENARIOS (UNCONFIGURED, MISMATCH, BACKUP, AMBIGUOUS, PLAN, APPLY) PASSED!"
+echo "ALL E2E SCENARIOS (M1 DOCTOR, M2 PLAN, M3 APPLY, M4 BACKUP) PASSED!"
 echo "================================================================="

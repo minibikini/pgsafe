@@ -5,6 +5,7 @@ import "fmt"
 const (
 	ErrCodeClusterAmbiguous = "postgres_cluster_ambiguous"
 	ErrCodeDiscoveryFailed  = "discovery_failed"
+	ErrCodeStanzaMismatch   = "pgbackrest_stanza_mismatch"
 )
 
 type OpError struct {

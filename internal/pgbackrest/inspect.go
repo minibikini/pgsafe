@@ -36,6 +36,18 @@ type BackupInfo struct {
 	Label     string          `json:"label"`
 	Type      string          `json:"type"`
 	Timestamp BackupTimestamp `json:"timestamp"`
+	LSN       *BackupLSN      `json:"lsn,omitempty"`
+	Info      *BackupDataInfo `json:"info,omitempty"`
+}
+
+type BackupLSN struct {
+	Start string `json:"start"`
+	Stop  string `json:"stop"`
+}
+
+type BackupDataInfo struct {
+	Size  int64 `json:"size"`
+	Delta int64 `json:"delta"`
 }
 
 type BackupTimestamp struct {
@@ -204,12 +216,20 @@ func (i *Inspector) Inspect(ctx context.Context, pg domain.PostgresFacts, wal do
 
 	var backups []domain.BackupFacts
 	for _, b := range matchedStanza.Backup {
-		backups = append(backups, domain.BackupFacts{
+		bf := domain.BackupFacts{
 			Label:     b.Label,
 			Type:      b.Type,
 			StartedAt: time.Unix(b.Timestamp.Start, 0).UTC(),
 			StoppedAt: time.Unix(b.Timestamp.Stop, 0).UTC(),
-		})
+		}
+		if b.LSN != nil {
+			bf.LSNStart = b.LSN.Start
+			bf.LSNStop = b.LSN.Stop
+		}
+		if b.Info != nil {
+			bf.SizeBytes = b.Info.Size
+		}
+		backups = append(backups, bf)
 	}
 	facts.Backups = backups
 
