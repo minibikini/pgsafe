@@ -392,7 +392,7 @@ func (i *Inspector) inspectViaConnection(ctx context.Context, conn Connection) (
 	// 8. archive_command
 	var archiveCmd string
 	if err := conn.QueryRow(ctx, QueryArchiveCommand).Scan(&archiveCmd); err == nil {
-		walFacts.ArchiveCommand = archiveCmd
+		walFacts.ArchiveCommand = strings.TrimSpace(archiveCmd)
 	}
 
 	// 9. last_archived_time
@@ -404,10 +404,16 @@ func (i *Inspector) inspectViaConnection(ctx context.Context, conn Connection) (
 	// 10. setting_sources for wal_level, archive_mode, archive_command
 	pgFacts.SettingSources = make(map[string]domain.SettingSourceFact)
 	for _, param := range []string{"wal_level", "archive_mode", "archive_command"} {
-		var name, val, src, srcFile string
+		var name, val, src, srcFile, resetVal string
 		var srcLine int
-		q := fmt.Sprintf("SELECT name, setting, source, COALESCE(sourcefile, ''), COALESCE(sourceline, 0) FROM pg_settings WHERE name = '%s';", param)
-		if err := conn.QueryRow(ctx, q).Scan(&name, &val, &src, &srcFile, &srcLine); err == nil {
+		q := fmt.Sprintf("SELECT name, setting, source, COALESCE(sourcefile, ''), COALESCE(sourceline, 0), COALESCE(reset_val, '') FROM pg_settings WHERE name = '%s';", param)
+		if err := conn.QueryRow(ctx, q).Scan(&name, &val, &src, &srcFile, &srcLine, &resetVal); err == nil {
+			if name == "archive_command" && strings.TrimSpace(val) == "(disabled)" {
+				// In PostgreSQL, SHOW/pg_settings returns "(disabled)" when archive_mode=off.
+				// If reset_val is non-empty, a foreign archive_command is configured!
+				// Only when reset_val is empty is archive_command genuinely unconfigured/default.
+				val = resetVal
+			}
 			pgFacts.SettingSources[param] = domain.SettingSourceFact{
 				Name:       name,
 				Value:      val,
@@ -415,6 +421,15 @@ func (i *Inspector) inspectViaConnection(ctx context.Context, conn Connection) (
 				SourceFile: srcFile,
 				SourceLine: srcLine,
 			}
+		}
+	}
+
+	// Resolve effective archive_command if SHOW returned "(disabled)"
+	if walFacts.ArchiveCommand == "(disabled)" {
+		if src, ok := pgFacts.SettingSources["archive_command"]; ok {
+			walFacts.ArchiveCommand = src.Value
+		} else {
+			walFacts.ArchiveCommand = ""
 		}
 	}
 

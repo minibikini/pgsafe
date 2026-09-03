@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/minibikini/pgsafe/internal/domain"
 	"github.com/minibikini/pgsafe/internal/exec"
@@ -211,6 +212,68 @@ func TestRegression_R2_PreRestart_ValidationBarrier(t *testing.T) {
 	}
 	if report.Error == nil || (report.Error.Code != "postgres_setting_error" && report.Error.Code != "stale_plan_precondition_failed") {
 		t.Errorf("expected postgres_setting_error or stale_plan_precondition_failed, got: %v", report.Error)
+	}
+}
+
+// Pre-restart validation: settings requiring server restart report "setting could not be applied"
+// in pg_file_settings before restart; this must NOT block restart.
+func TestRegression_PreRestart_SettingCouldNotBeApplied_Permitted(t *testing.T) {
+	doc := validDoc("main")
+	mockConn := &casMockConn{
+		entries: []postgres.FileSettingEntry{
+			{Name: "wal_level", Setting: "replica", SourceFile: doc.PostgresPostcondition.ConfigPath, Applied: true, SeqNo: 1},
+			{Name: "archive_mode", Setting: "on", SourceFile: doc.PostgresPostcondition.ConfigPath, Applied: false, Error: "setting could not be applied", SeqNo: 2},
+			{Name: "archive_command", Setting: "pgbackrest --stanza=main archive-push %p", SourceFile: doc.PostgresPostcondition.ConfigPath, Applied: true, SeqNo: 3},
+		},
+	}
+
+	engine := newTestExecutorWithDiscoverer(&recordingRunner{}, doc)
+	engine.Connector = func(ctx context.Context, connStr string) (postgres.Connection, error) {
+		return mockConn, nil
+	}
+
+	applyErr := engine.VerifyFileSettingsPreRestart(context.Background(), doc.TargetCluster, doc.PostgresPostcondition)
+	if applyErr != nil {
+		t.Fatalf("expected nil error when only error is 'setting could not be applied', got: %v", applyErr)
+	}
+}
+
+func TestRegression_PreRestart_SettingCouldNotBeApplied_UnrelatedOrInvalidRefused(t *testing.T) {
+	doc := validDoc("main")
+
+	// Case 1: Unrelated setting in foreign file with "setting could not be applied" -> refused
+	mockConn1 := &casMockConn{
+		entries: []postgres.FileSettingEntry{
+			{Name: "shared_buffers", Setting: "256MB", SourceFile: "postgresql.conf", Applied: false, Error: "setting could not be applied", SeqNo: 1},
+			{Name: "wal_level", Setting: "replica", SourceFile: doc.PostgresPostcondition.ConfigPath, Applied: true, SeqNo: 2},
+			{Name: "archive_mode", Setting: "on", SourceFile: doc.PostgresPostcondition.ConfigPath, Applied: false, Error: "setting could not be applied", SeqNo: 3},
+			{Name: "archive_command", Setting: "pgbackrest --stanza=main archive-push %p", SourceFile: doc.PostgresPostcondition.ConfigPath, Applied: true, SeqNo: 4},
+		},
+	}
+	engine1 := newTestExecutorWithDiscoverer(&recordingRunner{}, doc)
+	engine1.Connector = func(ctx context.Context, connStr string) (postgres.Connection, error) {
+		return mockConn1, nil
+	}
+	err1 := engine1.VerifyFileSettingsPreRestart(context.Background(), doc.TargetCluster, doc.PostgresPostcondition)
+	if err1 == nil || err1.Code != "postgres_setting_error" {
+		t.Fatalf("expected postgres_setting_error for unrelated setting failure, got: %v", err1)
+	}
+
+	// Case 2: Managed setting with unexpected/invalid value and "setting could not be applied" -> refused
+	mockConn2 := &casMockConn{
+		entries: []postgres.FileSettingEntry{
+			{Name: "wal_level", Setting: "replica", SourceFile: doc.PostgresPostcondition.ConfigPath, Applied: true, SeqNo: 1},
+			{Name: "archive_mode", Setting: "bogus", SourceFile: doc.PostgresPostcondition.ConfigPath, Applied: false, Error: "setting could not be applied", SeqNo: 2},
+			{Name: "archive_command", Setting: "pgbackrest --stanza=main archive-push %p", SourceFile: doc.PostgresPostcondition.ConfigPath, Applied: true, SeqNo: 3},
+		},
+	}
+	engine2 := newTestExecutorWithDiscoverer(&recordingRunner{}, doc)
+	engine2.Connector = func(ctx context.Context, connStr string) (postgres.Connection, error) {
+		return mockConn2, nil
+	}
+	err2 := engine2.VerifyFileSettingsPreRestart(context.Background(), doc.TargetCluster, doc.PostgresPostcondition)
+	if err2 == nil || err2.Code != "postgres_setting_error" {
+		t.Fatalf("expected postgres_setting_error for invalid value failure, got: %v", err2)
 	}
 }
 
@@ -4902,15 +4965,26 @@ func TestRegression_P3_2k_P1B_3_RecreationBeforeFinalVerification_NeverConverged
 		return os.Remove(path)
 	}
 
-	// We can hook file recreation right as second file is written
-	// So we start a goroutine that waits for confPath to be deleted, then recreates it!
+	stop := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		for i := 0; i < 100; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
 			if _, statErr := os.Stat(confPath); os.IsNotExist(statErr) {
 				_ = os.WriteFile(confPath, []byte(vendorContent), 0640)
-				break
+				return
 			}
+			time.Sleep(time.Millisecond)
 		}
+	}()
+	defer func() {
+		close(stop)
+		<-done
 	}()
 
 	rep, err := engine.Execute(context.Background(), doc, executor.ExecuteOptions{})

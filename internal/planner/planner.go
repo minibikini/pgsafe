@@ -194,10 +194,18 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 	// 7. Existing archive_command conflict
 	wal := state.Recovery.WAL
 	expectedArchiveCmd := fmt.Sprintf("pgbackrest --stanza=%s archive-push %%p", cfg.Stanza)
-	if wal.ArchiveCommand != "" && wal.ArchiveCommand != expectedArchiveCmd {
+	if wal.ArchiveCommand != "" && wal.ArchiveCommand != "(disabled)" && wal.ArchiveCommand != expectedArchiveCmd {
 		return changes, &domain.OpError{
 			Code:    "archive_command_conflict",
 			Message: fmt.Sprintf("existing archive_command is non-empty (%q); refusing to overwrite foreign archiver", wal.ArchiveCommand),
+		}
+	}
+	if src, ok := pg.SettingSources["archive_command"]; ok {
+		if src.Value != "" && src.Value != "(disabled)" && src.Value != expectedArchiveCmd {
+			return changes, &domain.OpError{
+				Code:    "archive_command_conflict",
+				Message: fmt.Sprintf("existing archive_command is non-empty (%q); refusing to overwrite foreign archiver", src.Value),
+			}
 		}
 	}
 

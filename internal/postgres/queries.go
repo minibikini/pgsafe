@@ -18,7 +18,7 @@ const (
 	QuerySystemIdentifier = "SELECT system_identifier::text FROM pg_control_system();"
 	QueryLastArchived     = "SELECT last_archived_time FROM pg_stat_archiver;"
 	QuerySettingSources   = `
-SELECT name, setting, source, COALESCE(sourcefile, ''), COALESCE(sourceline, 0)
+SELECT name, setting, source, COALESCE(sourcefile, ''), COALESCE(sourceline, 0), COALESCE(reset_val, '')
 FROM pg_settings
 WHERE name IN ('wal_level', 'archive_mode', 'archive_command');`
 	QueryFileSettings = `

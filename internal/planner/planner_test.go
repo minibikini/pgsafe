@@ -860,6 +860,129 @@ func TestPlanner_ExistingArchiveCommandConflict(t *testing.T) {
 	}
 }
 
+func TestPlanner_ArchiveModeOff_ForeignArchiveCommand_Refused(t *testing.T) {
+	p := planner.NewPlanner()
+
+	state := domain.PlanningState{
+		Recovery: domain.Facts{
+			Postgres: domain.PostgresFacts{
+				Running:          true,
+				Inspectable:      true,
+				MajorVersion:     16,
+				ConfigFile:       "/etc/postgresql/16/main/postgresql.conf",
+				ClusterName:      "main",
+				ServiceUnit:      "postgresql@16-main.service",
+				SystemIdentifier: "1234567890",
+				SettingSources: map[string]domain.SettingSourceFact{
+					"archive_command": {
+						Name:       "archive_command",
+						Value:      "/usr/bin/custom-archiver %p",
+						Source:     "configuration file",
+						SourceFile: "/etc/postgresql/16/main/conf.d/foreign.conf",
+					},
+				},
+			},
+			WAL: domain.WALFacts{
+				Level:          "replica",
+				ArchiveMode:    "off",
+				ArchiveCommand: "/usr/bin/custom-archiver %p",
+			},
+			PgBackRest: domain.PgBackRestFacts{
+				Installed: true,
+			},
+		},
+		Host: domain.HostFacts{
+			OSFamily: "debian",
+			PostgresConfigState: domain.PostgresConfigState{
+				Path: "/etc/postgresql/16/main/conf.d/99-pgsafe.conf",
+			},
+		},
+	}
+
+	cfg := domain.DesiredConfig{
+		Stanza: "main",
+		Repository: domain.RepositoryConfig{
+			Type:      domain.RepoTypePosix,
+			PosixPath: "/var/lib/pgbackrest",
+		},
+	}
+
+	_, err := p.Plan(state, cfg)
+	if err == nil {
+		t.Fatalf("expected error on foreign archive_command conflict when archive_mode=off")
+	}
+
+	var opErr *domain.OpError
+	if !errors.As(err, &opErr) || opErr.Code != "archive_command_conflict" {
+		t.Errorf("expected error code archive_command_conflict, got: %v", err)
+	}
+}
+
+func TestPlanner_FreshPostgresDefaultArchiveCommand_Success(t *testing.T) {
+	p := planner.NewPlanner()
+
+	state := domain.PlanningState{
+		Recovery: domain.Facts{
+			Postgres: domain.PostgresFacts{
+				Running:          true,
+				Inspectable:      true,
+				MajorVersion:     16,
+				ConfigFile:       "/etc/postgresql/16/main/postgresql.conf",
+				ClusterName:      "main",
+				ServiceUnit:      "postgresql@16-main.service",
+				SystemIdentifier: "1234567890",
+				SettingSources: map[string]domain.SettingSourceFact{
+					"archive_command": {
+						Name:   "archive_command",
+						Value:  "",
+						Source: "default",
+					},
+					"archive_mode": {
+						Name:   "archive_mode",
+						Value:  "off",
+						Source: "default",
+					},
+					"wal_level": {
+						Name:   "wal_level",
+						Value:  "replica",
+						Source: "default",
+					},
+				},
+			},
+			WAL: domain.WALFacts{
+				Level:          "replica",
+				ArchiveMode:    "off",
+				ArchiveCommand: "",
+			},
+			PgBackRest: domain.PgBackRestFacts{
+				Installed: true,
+			},
+		},
+		Host: domain.HostFacts{
+			OSFamily: "debian",
+			PostgresConfigState: domain.PostgresConfigState{
+				Path: "/etc/postgresql/16/main/conf.d/99-pgsafe.conf",
+			},
+		},
+	}
+
+	cfg := domain.DesiredConfig{
+		Stanza: "main",
+		Repository: domain.RepositoryConfig{
+			Type:      domain.RepoTypePosix,
+			PosixPath: "/var/lib/pgbackrest",
+		},
+	}
+
+	doc, err := p.Plan(state, cfg)
+	if err != nil {
+		t.Fatalf("expected plan to succeed on fresh default archive_command, got error: %v", err)
+	}
+	if len(doc.Operations) == 0 {
+		t.Errorf("expected plan operations to be generated, got 0")
+	}
+}
+
 func TestPlanner_UnsupportedOS(t *testing.T) {
 	p := planner.NewPlanner()
 

@@ -747,12 +747,28 @@ func (e *Executor) verifyFileSettingsPreRestart(ctx context.Context, target doma
 		}
 	}
 
-	// 1. Check for ANY syntax/configuration error across all configuration files
+	expectedValues := make(map[string]string)
+	for _, s := range postcond.Settings {
+		expectedValues[s.Name] = strings.Trim(strings.TrimSpace(s.Value), "'\"")
+	}
+
+	// 1. Check for ANY syntax/configuration error across all configuration files.
+	// In PostgreSQL pg_file_settings, postmaster-context settings report
+	// error="setting could not be applied" when read by a running server before restart.
+	// We strictly permit this error ONLY for pgsafe-managed restart-required settings
+	// located in expectedPath whose parsed value already matches the postcondition.
 	for _, entry := range entries {
 		if entry.Error != "" {
-			return &ApplyError{
-				Code:    "postgres_setting_error",
-				Message: fmt.Sprintf("syntax error in PostgreSQL configuration file %s (seqno %d): %s", entry.SourceFile, entry.SeqNo, entry.Error),
+			isManagedRestartSetting := entry.Error == "setting could not be applied" &&
+				entry.SourceFile == expectedPath &&
+				(entry.Name == "archive_mode" || entry.Name == "wal_level") &&
+				strings.Trim(strings.TrimSpace(entry.Setting), "'\"") == expectedValues[entry.Name]
+
+			if !isManagedRestartSetting {
+				return &ApplyError{
+					Code:    "postgres_setting_error",
+					Message: fmt.Sprintf("syntax error in PostgreSQL configuration file %s (seqno %d): %s", entry.SourceFile, entry.SeqNo, entry.Error),
+				}
 			}
 		}
 	}
@@ -769,10 +785,6 @@ func (e *Executor) verifyFileSettingsPreRestart(ctx context.Context, target doma
 	}
 
 	// 3. Ensure ALL 3 managed settings are present, owned by expectedPath, and have exact desired parsed values
-	expectedValues := make(map[string]string)
-	for _, s := range postcond.Settings {
-		expectedValues[s.Name] = strings.Trim(strings.TrimSpace(s.Value), "'\"")
-	}
 
 	for _, name := range []string{"wal_level", "archive_mode", "archive_command"} {
 		entry, ok := latestPerParam[name]

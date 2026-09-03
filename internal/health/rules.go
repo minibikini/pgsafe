@@ -129,7 +129,7 @@ func evaluateArchiveCommand(facts domain.Facts) *domain.CheckResult {
 			Summary: "WAL archiving unavailable",
 		}
 	}
-	if facts.WAL.ArchiveCommand != "" {
+	if facts.WAL.ArchiveCommand != "" && facts.WAL.ArchiveCommand != "(disabled)" {
 		return &domain.CheckResult{
 			ID:       "wal.archive_command",
 			Status:   domain.CheckPass,

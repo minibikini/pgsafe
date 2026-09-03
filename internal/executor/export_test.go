@@ -17,6 +17,11 @@ func (e *Executor) VerifyPostconditions(ctx context.Context, doc domain.PlanDocu
 	return e.verifyPostconditions(ctx, doc)
 }
 
+// VerifyFileSettingsPreRestart exports verifyFileSettingsPreRestart for external package tests.
+func (e *Executor) VerifyFileSettingsPreRestart(ctx context.Context, target domain.ClusterIdentifier, postcond *domain.PostgresPostcondition) *ApplyError {
+	return e.verifyFileSettingsPreRestart(ctx, target, postcond)
+}
+
 // MockTestIdentity configures the executor to resolve "root" and "postgres" to current user
 // during unit tests outside of a root Linux environment.
 func MockTestIdentity(e *Executor) {

@@ -16,35 +16,44 @@ import (
 )
 
 type mockRow struct {
-	val any
-	err error
+	val  any
+	vals []any
+	err  error
+}
+
+func assignVal(d any, val any) {
+	switch dst := d.(type) {
+	case *string:
+		if s, ok := val.(string); ok {
+			*dst = s
+		}
+	case *int:
+		if i, ok := val.(int); ok {
+			*dst = i
+		}
+	case **time.Time:
+		if t, ok := val.(*time.Time); ok {
+			*dst = t
+		}
+	}
 }
 
 func (r mockRow) Scan(dest ...any) error {
 	if r.err != nil {
 		return r.err
 	}
+	if len(r.vals) > 0 {
+		for i, v := range r.vals {
+			if i < len(dest) {
+				assignVal(dest[i], v)
+			}
+		}
+		return nil
+	}
 	if len(dest) == 0 {
 		return nil
 	}
-
-	switch d := dest[0].(type) {
-	case *string:
-		if s, ok := r.val.(string); ok {
-			*d = s
-			return nil
-		}
-	case *int:
-		if i, ok := r.val.(int); ok {
-			*d = i
-			return nil
-		}
-	case **time.Time:
-		if t, ok := r.val.(*time.Time); ok {
-			*d = t
-			return nil
-		}
-	}
+	assignVal(dest[0], r.val)
 	return nil
 }
 
@@ -243,4 +252,83 @@ func TestInspector_Inspect_AmbiguousClusters(t *testing.T) {
 		t.Errorf("expected error code postgres_cluster_ambiguous")
 	}
 	_ = inspector
+}
+
+func TestInspector_Inspect_ArchiveCommand_DefaultEmptyNormalized(t *testing.T) {
+	archiveSettingQuery := "SELECT name, setting, source, COALESCE(sourcefile, ''), COALESCE(sourceline, 0), COALESCE(reset_val, '') FROM pg_settings WHERE name = 'archive_command';"
+	conn := &mockConn{
+		responses: map[string]mockRow{
+			postgres.QueryServerVersion:    {val: "16.1"},
+			postgres.QueryDataDirectory:    {val: "/var/lib/postgresql/16/main"},
+			postgres.QueryConfigFile:       {val: "/etc/postgresql/16/main/postgresql.conf"},
+			postgres.QueryPort:             {val: "5432"},
+			postgres.QueryCurrentUser:      {val: "postgres"},
+			postgres.QueryWALLevel:         {val: "replica"},
+			postgres.QueryArchiveMode:      {val: "off"},
+			postgres.QueryArchiveCommand:   {val: "(disabled)"},
+			postgres.QuerySystemIdentifier: {val: "1234567890"},
+			archiveSettingQuery:            {vals: []any{"archive_command", "(disabled)", "default", "", 0, ""}},
+		},
+	}
+
+	inspector := &postgres.Inspector{
+		TargetConnStr: "test",
+		Connector: func(ctx context.Context, connString string) (postgres.Connection, error) {
+			return conn, nil
+		},
+	}
+
+	pgFacts, walFacts, err := inspector.Inspect(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if walFacts.ArchiveCommand != "" {
+		t.Errorf("expected archive_command to be normalized to empty string, got %q", walFacts.ArchiveCommand)
+	}
+	if src, ok := pgFacts.SettingSources["archive_command"]; ok {
+		if src.Value != "" {
+			t.Errorf("expected setting source archive_command value to be empty, got %q", src.Value)
+		}
+	}
+}
+
+func TestInspector_Inspect_ArchiveCommand_ForeignConfiguredWithArchiveModeOff_Preserved(t *testing.T) {
+	archiveSettingQuery := "SELECT name, setting, source, COALESCE(sourcefile, ''), COALESCE(sourceline, 0), COALESCE(reset_val, '') FROM pg_settings WHERE name = 'archive_command';"
+	conn := &mockConn{
+		responses: map[string]mockRow{
+			postgres.QueryServerVersion:    {val: "16.1"},
+			postgres.QueryDataDirectory:    {val: "/var/lib/postgresql/16/main"},
+			postgres.QueryConfigFile:       {val: "/etc/postgresql/16/main/postgresql.conf"},
+			postgres.QueryPort:             {val: "5432"},
+			postgres.QueryCurrentUser:      {val: "postgres"},
+			postgres.QueryWALLevel:         {val: "replica"},
+			postgres.QueryArchiveMode:      {val: "off"},
+			postgres.QueryArchiveCommand:   {val: "(disabled)"},
+			postgres.QuerySystemIdentifier: {val: "1234567890"},
+			archiveSettingQuery:            {vals: []any{"archive_command", "(disabled)", "configuration file", "/etc/postgresql/16/main/conf.d/foreign.conf", 1, "foreign-archiver %p"}},
+		},
+	}
+
+	inspector := &postgres.Inspector{
+		TargetConnStr: "test",
+		Connector: func(ctx context.Context, connString string) (postgres.Connection, error) {
+			return conn, nil
+		},
+	}
+
+	pgFacts, walFacts, err := inspector.Inspect(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if walFacts.ArchiveCommand != "foreign-archiver %p" {
+		t.Errorf("expected foreign archive_command to be preserved from reset_val, got %q", walFacts.ArchiveCommand)
+	}
+	if src, ok := pgFacts.SettingSources["archive_command"]; ok {
+		if src.Value != "foreign-archiver %p" {
+			t.Errorf("expected setting source archive_command value to be foreign-archiver %%p, got %q", src.Value)
+		}
+		if src.SourceFile != "/etc/postgresql/16/main/conf.d/foreign.conf" {
+			t.Errorf("expected source file to be foreign.conf, got %q", src.SourceFile)
+		}
+	}
 }

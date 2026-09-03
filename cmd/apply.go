@@ -44,6 +44,10 @@ var applyCmd = &cobra.Command{
 
 		var doc domain.PlanDocument
 
+		if applyPlanFile == "" && len(args) > 0 {
+			applyPlanFile = args[0]
+		}
+
 		if applyPlanFile != "" {
 			data, err := os.ReadFile(applyPlanFile)
 			if err != nil {

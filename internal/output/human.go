@@ -35,7 +35,7 @@ func RenderStatus(w io.Writer, report domain.Report) error {
 	// WAL archive
 	walStatus := "disabled"
 	if facts.WAL.ArchiveMode == "on" || facts.WAL.ArchiveMode == "always" {
-		if facts.WAL.ArchiveCommand != "" {
+		if facts.WAL.ArchiveCommand != "" && facts.WAL.ArchiveCommand != "(disabled)" {
 			walStatus = "enabled"
 		}
 	}
