@@ -42,9 +42,9 @@ echo "--> Generating checksums.txt..."
 (
     cd "${DIST_DIR}"
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum pgsafe* > checksums.txt
+        sha256sum pgsafe_*.tar.gz > checksums.txt
     else
-        shasum -a 256 pgsafe* > checksums.txt
+        shasum -a 256 pgsafe_*.tar.gz > checksums.txt
     fi
 )
 
