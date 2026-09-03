@@ -33,3 +33,11 @@ run = "golangci-lint run"
 [tasks.check]
 description = "Run all validation checks (test + lint)"
 depends = ["test", "lint"]
+
+[tasks."release:build"]
+description = "Build static Linux release binaries, archives, and checksums in dist/"
+run = "./scripts/build-release.sh"
+
+[tasks."release:check"]
+description = "Smoke test built release artifacts in dist/"
+run = "./scripts/smoke-test-release.sh"

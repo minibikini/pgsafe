@@ -11,6 +11,19 @@ import (
 var version = "dev"
 var jsonOutput bool
 
+var versionCmd = &cobra.Command{
+	Use:   "version",
+	Short: "Print pgsafe version",
+	Run: func(cmd *cobra.Command, args []string) {
+		if jsonOutput {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "{\"version\":%q}\n", version)
+			return
+		}
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "pgsafe version %s\n", version)
+	},
+}
+
+
 type ExitCodeError struct {
 	Code int
 }
@@ -38,6 +51,8 @@ func Execute() {
 }
 
 func init() {
+	rootCmd.Version = version
+	rootCmd.AddCommand(versionCmd)
 	rootCmd.PersistentFlags().BoolVar(
 		&jsonOutput,
 		"json",

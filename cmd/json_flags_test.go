@@ -6,7 +6,7 @@ import (
 )
 
 func TestJSONFlag_GlobalAndLocalPlacement(t *testing.T) {
-	commands := []string{"status", "doctor", "plan", "apply", "backup", "drill", "restore"}
+	commands := []string{"status", "doctor", "plan", "apply", "backup", "drill", "restore", "version"}
 
 	for _, subcmd := range commands {
 		t.Run("global placement: pgsafe --json "+subcmd, func(t *testing.T) {
@@ -36,3 +36,31 @@ func TestJSONFlag_GlobalAndLocalPlacement(t *testing.T) {
 		})
 	}
 }
+
+func TestVersionReporting(t *testing.T) {
+	t.Run("pgsafe version (human)", func(t *testing.T) {
+		jsonOutput = false
+		var buf bytes.Buffer
+		versionCmd.SetOut(&buf)
+		versionCmd.Run(versionCmd, []string{})
+
+		expected := "pgsafe version " + version + "\n"
+		if buf.String() != expected {
+			t.Errorf("expected %q, got %q", expected, buf.String())
+		}
+	})
+
+	t.Run("pgsafe version --json", func(t *testing.T) {
+		jsonOutput = true
+		var buf bytes.Buffer
+		versionCmd.SetOut(&buf)
+		versionCmd.Run(versionCmd, []string{})
+
+		expected := "{\"version\":\"" + version + "\"}\n"
+		if buf.String() != expected {
+			t.Errorf("expected %q, got %q", expected, buf.String())
+		}
+	})
+}
+
+
