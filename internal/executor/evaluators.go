@@ -694,7 +694,7 @@ func (e *Executor) classifyTimerRuntimeState(ctx context.Context, timerName stri
 		return PreconditionConflict, fmt.Sprintf("systemd unit %s is masked (%s); manual unmask required", timerName, enOut)
 	}
 
-	if enOut == "not-found" || resEn.ExitCode == 4 {
+	if enOut == "not-found" || resEn.ExitCode == 4 || (resEn.ExitCode == 1 && enOut == "" && strings.Contains(string(resEn.Stderr), "No such file or directory")) {
 		return PreconditionPending, "not-found"
 	}
 

@@ -22,6 +22,11 @@ func (e *Executor) VerifyFileSettingsPreRestart(ctx context.Context, target doma
 	return e.verifyFileSettingsPreRestart(ctx, target, postcond)
 }
 
+// ClassifyTimerRuntimeState exports classifyTimerRuntimeState for external package tests.
+func (e *Executor) ClassifyTimerRuntimeState(ctx context.Context, timerName string) (PreconditionState, string) {
+	return e.classifyTimerRuntimeState(ctx, timerName)
+}
+
 // MockTestIdentity configures the executor to resolve "root" and "postgres" to current user
 // during unit tests outside of a root Linux environment.
 func MockTestIdentity(e *Executor) {

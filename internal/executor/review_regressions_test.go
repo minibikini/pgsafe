@@ -411,6 +411,35 @@ func TestRegression_OpStanzaCreate_PosixRepoDir_CreationAndImmutability(t *testi
 	}
 }
 
+func TestRegression_Systemd252_TimerNotFound_ClassifiedAsPending(t *testing.T) {
+	runner := &recordingRunner{
+		runFn: func(ctx context.Context, name string, args ...string) (exec.CommandResult, error) {
+			if name == "systemctl" && len(args) >= 2 {
+				if args[0] == "is-enabled" {
+					return exec.CommandResult{
+						ExitCode: 1,
+						Stdout:   []byte(""),
+						Stderr:   []byte("Failed to get unit file state for test.timer: No such file or directory\n"),
+					}, nil
+				}
+				if args[0] == "is-active" {
+					return exec.CommandResult{
+						ExitCode: 3,
+						Stdout:   []byte("inactive\n"),
+					}, nil
+				}
+			}
+			return exec.CommandResult{ExitCode: 0}, nil
+		},
+	}
+
+	e := &executor.Executor{Runner: runner}
+	state, reason := e.ClassifyTimerRuntimeState(context.Background(), "test.timer")
+	if state != executor.PreconditionPending {
+		t.Fatalf("expected PreconditionPending for systemd 252 not-found state, got %v (reason: %s)", state, reason)
+	}
+}
+
 // R3: Stanza evaluator typed JSON parsing, empty repo handling, and fail-closed errors
 func TestRegression_R3_Stanza_TypedJSON(t *testing.T) {
 	doc := validDoc("main")
