@@ -2,10 +2,7 @@ package drill
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,12 +15,12 @@ import (
 	"github.com/minibikini/pgsafe/internal/health"
 	"github.com/minibikini/pgsafe/internal/postgres"
 	"github.com/minibikini/pgsafe/internal/recovery"
+	"github.com/minibikini/pgsafe/internal/restore"
 )
 
 type DrillOptions struct {
-	Stanza    string
-	Port      int
-	StatePath string
+	Stanza string
+	Port   int
 }
 
 type DrillReport struct {
@@ -47,6 +44,7 @@ type Manager struct {
 	Connector   postgres.Connector
 	ToolVersion string
 	StatePath   string
+	PgCtlPath   string
 }
 
 func NewManager(runner exec.CommandRunner, version string) *Manager {
@@ -63,10 +61,7 @@ func NewManager(runner exec.CommandRunner, version string) *Manager {
 func (m *Manager) RunDrill(ctx context.Context, opts DrillOptions) (DrillReport, error) {
 	startTime := time.Now()
 
-	statePath := opts.StatePath
-	if statePath == "" {
-		statePath = m.StatePath
-	}
+	statePath := m.StatePath
 	if statePath == "" {
 		statePath = recovery.DefaultDrillStatePath
 	}
@@ -113,20 +108,71 @@ func (m *Manager) RunDrill(ctx context.Context, opts DrillOptions) (DrillReport,
 		return report, report.Error
 	}
 
+	// Exact stanza matching: no guessing or cluster-name fallback
 	stanza := opts.Stanza
-	if stanza == "" {
+	if stanza != "" {
+		if facts.PgBackRest.Stanza == "" || stanza != facts.PgBackRest.Stanza {
+			report.Error = &domain.OpError{
+				Code:    domain.ErrCodeStanzaMismatch,
+				Message: fmt.Sprintf("requested stanza %q does not match configured pgBackRest stanza %q", stanza, facts.PgBackRest.Stanza),
+			}
+			return report, report.Error
+		}
+	} else {
 		stanza = facts.PgBackRest.Stanza
-	}
-	if stanza == "" {
-		stanza = facts.Postgres.ClusterName
-	}
-	if stanza == "" {
-		stanza = "main"
+		if stanza == "" {
+			report.Error = &domain.OpError{
+				Code:    "pgbackrest_not_configured",
+				Message: "pgBackRest is not configured; run 'pgsafe apply' first",
+			}
+			return report, report.Error
+		}
 	}
 	report.Stanza = stanza
 
-	latestBackup := facts.PgBackRest.Backups[len(facts.PgBackRest.Backups)-1]
-	report.LatestBackupLabel = latestBackup.Label
+	// Deterministically select the latest backup
+	latestBackup := domain.FindLatestBackup(facts.PgBackRest.Backups)
+	if latestBackup == nil {
+		report.Error = &domain.OpError{
+			Code:    "no_backups_found",
+			Message: "no valid backups found in repository",
+		}
+		return report, report.Error
+	}
+	selectedBackup := latestBackup.Label
+	report.LatestBackupLabel = selectedBackup
+
+	// P0-3 & P0-4: Authoritative pre-mutation proof BEFORE workspace creation or restore:
+	// - exact stanza exists and is healthy
+	// - exact selected backup exists
+	// - referenced database generation exists and system_identifier matches active cluster
+	// - user tablespaces are strictly forbidden to guarantee bounded workspace isolation
+	_, inspectErr := restore.InspectAndValidateBackup(
+		ctx,
+		m.Runner,
+		stanza,
+		selectedBackup,
+		facts.Postgres.SystemIdentifier,
+		true,
+		domain.ErrCodeDrillTablespacesUnsupported,
+	)
+	if inspectErr != nil {
+		report.Error = mapDrillInspectError(inspectErr)
+		return report, report.Error
+	}
+
+	// Validate exact pg_ctl binary (NO PATH FALLBACK!)
+	pgCtlBin := m.PgCtlPath
+	if pgCtlBin == "" {
+		pgCtlBin = fmt.Sprintf("/usr/lib/postgresql/%d/bin/pg_ctl", facts.Postgres.MajorVersion)
+	}
+	if _, statErr := os.Stat(pgCtlBin); statErr != nil {
+		report.Error = &domain.OpError{
+			Code:    "verification_binary_not_found",
+			Message: fmt.Sprintf("exact PostgreSQL %d binary %s does not exist or is not accessible", facts.Postgres.MajorVersion, pgCtlBin),
+		}
+		return report, report.Error
+	}
 
 	// 2. Prepare isolated workspace & port
 	drillDir, err := os.MkdirTemp("/var/lib/postgresql", "pgsafe-drill-*")
@@ -141,18 +187,43 @@ func (m *Manager) RunDrill(ctx context.Context, opts DrillOptions) (DrillReport,
 		}
 	}
 
+	var startAttempted bool
+	var stopProven bool
+
+	// Stateful fail-closed cleanup:
+	// Invariant: NEVER delete PGDATA out from under a running or potentially running PostgreSQL process!
+	// If start was ever attempted, only delete directory if process stop was positively proven.
+	defer func() {
+		if startAttempted && !stopProven {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			var stopRes exec.CommandResult
+			var stopErr error
+			if os.Geteuid() == 0 {
+				stopRes, stopErr = m.Runner.Run(stopCtx, "runuser", "-u", "postgres", "--", pgCtlBin, "-D", drillDir, "stop", "-m", "immediate")
+			} else {
+				stopRes, stopErr = m.Runner.Run(stopCtx, pgCtlBin, "-D", drillDir, "stop", "-m", "immediate")
+			}
+			if stopErr == nil && stopRes.ExitCode == 0 {
+				stopProven = true
+			}
+		}
+
+		if !startAttempted || stopProven {
+			_ = os.RemoveAll(drillDir)
+		}
+	}()
+
 	// Ensure permissions
 	_ = os.Chmod(drillDir, 0700)
 	if os.Geteuid() == 0 {
-		// Run chown to postgres:postgres
 		_, _ = m.Runner.Run(ctx, "chown", "-R", "postgres:postgres", drillDir)
 	}
 
 	drillPort := opts.Port
 	if drillPort <= 0 {
-		drillPort, err = findFreePort(5440)
+		drillPort, err = restore.FindFreePort(5440)
 		if err != nil {
-			_ = os.RemoveAll(drillDir)
 			report.Error = &domain.OpError{
 				Code:    "port_allocation_failed",
 				Message: fmt.Sprintf("failed to allocate free port for drill: %v", err),
@@ -161,27 +232,23 @@ func (m *Manager) RunDrill(ctx context.Context, opts DrillOptions) (DrillReport,
 		}
 	}
 
-	pgCtlBin := fmt.Sprintf("/usr/lib/postgresql/%d/bin/pg_ctl", facts.Postgres.MajorVersion)
-	if _, statErr := os.Stat(pgCtlBin); statErr != nil {
-		pgCtlBin = "pg_ctl"
+	// 3. Restore backup into isolated workspace with explicit --set, --type=immediate, --target-action=promote
+	restoreArgs := []string{
+		"pgbackrest",
+		"--stanza=" + stanza,
+		"--set=" + selectedBackup,
+		"--pg1-path=" + drillDir,
+		"--type=immediate",
+		"--target-action=promote",
+		"restore",
 	}
 
-	// Guarantee cleanup of temp cluster and files
-	defer func() {
-		if os.Geteuid() == 0 {
-			_, _ = m.Runner.Run(context.Background(), "runuser", "-u", "postgres", "--", pgCtlBin, "-D", drillDir, "stop", "-m", "immediate")
-		} else {
-			_, _ = m.Runner.Run(context.Background(), pgCtlBin, "-D", drillDir, "stop", "-m", "immediate")
-		}
-		_ = os.RemoveAll(drillDir)
-	}()
-
-	// 3. Restore backup into isolated workspace
 	var restoreRes exec.CommandResult
 	if os.Geteuid() == 0 {
-		restoreRes, err = m.Runner.Run(ctx, "runuser", "-u", "postgres", "--", "pgbackrest", "--stanza="+stanza, "--pg1-path="+drillDir, "--type=immediate", "restore")
+		cmdArgs := append([]string{"runuser", "-u", "postgres", "--"}, restoreArgs...)
+		restoreRes, err = m.Runner.Run(ctx, cmdArgs[0], cmdArgs[1:]...)
 	} else {
-		restoreRes, err = m.Runner.Run(ctx, "pgbackrest", "--stanza="+stanza, "--pg1-path="+drillDir, "--type=immediate", "restore")
+		restoreRes, err = m.Runner.Run(ctx, restoreArgs[0], restoreArgs[1:]...)
 	}
 
 	if err != nil || restoreRes.ExitCode != 0 {
@@ -197,33 +264,44 @@ func (m *Manager) RunDrill(ctx context.Context, opts DrillOptions) (DrillReport,
 		return report, report.Error
 	}
 
-	confPath := filepath.Join(drillDir, "postgresql.conf")
-	hbaPath := filepath.Join(drillDir, "pg_hba.conf")
-	identPath := filepath.Join(drillDir, "pg_ident.conf")
-	logPath := filepath.Join(drillDir, "postgresql.log")
-
-	// Ensure postgresql.conf, pg_hba.conf and pg_ident.conf exist for isolated recovery
-	if _, statErr := os.Stat(confPath); os.IsNotExist(statErr) {
-		_ = os.WriteFile(confPath, []byte("# Minimal config for pgsafe recovery drill\nlisten_addresses = ''\narchive_mode = off\n"), 0600)
-		if os.Geteuid() == 0 {
-			_, _ = m.Runner.Run(ctx, "chown", "postgres:postgres", confPath)
+	// P1-8: Inspect restored postgresql.auto.conf before start against exact expected recovery semantics.
+	autoConfPath := filepath.Join(drillDir, "postgresql.auto.conf")
+	autoData, readErr := os.ReadFile(autoConfPath)
+	if readErr != nil {
+		report.Error = &domain.OpError{
+			Code:    "restored_config_uninspectable",
+			Message: fmt.Sprintf("failed to read restored postgresql.auto.conf: %v", readErr),
 		}
+		return report, report.Error
 	}
-	if _, statErr := os.Stat(hbaPath); os.IsNotExist(statErr) {
-		_ = os.WriteFile(hbaPath, []byte("local all all trust\nhost all all 127.0.0.1/32 trust\n"), 0600)
-		if os.Geteuid() == 0 {
-			_, _ = m.Runner.Run(ctx, "chown", "postgres:postgres", hbaPath)
-		}
-	}
-	if _, statErr := os.Stat(identPath); os.IsNotExist(statErr) {
-		_ = os.WriteFile(identPath, []byte(""), 0600)
-		if os.Geteuid() == 0 {
-			_, _ = m.Runner.Run(ctx, "chown", "postgres:postgres", identPath)
-		}
+	if confErr := restore.ValidateAutoConf(string(autoData), drillDir, stanza); confErr != nil {
+		report.Error = confErr
+		return report, report.Error
 	}
 
-	pgOptions := fmt.Sprintf("-p %d -k %s -c data_directory=%s -c hba_file=%s -c ident_file=%s -c listen_addresses='' -c archive_mode=off", drillPort, drillDir, drillDir, hbaPath, identPath)
+	// P1-8: Generate dedicated, invocation-owned verification configs (never trusting host/restored settings)
+	verifyConfPath, verifyHbaPath, verifyIdentPath, logPath, confErr := restore.WriteVerificationConfigs(drillDir, drillPort, m.Runner)
+	if confErr != nil {
+		report.Error = &domain.OpError{
+			Code:    "verification_config_failed",
+			Message: fmt.Sprintf("failed to write verification config: %v", confErr),
+		}
+		return report, report.Error
+	}
+
+	// 4. Start isolated verification cluster with explicit config_file override
+	pgOptions := fmt.Sprintf(
+		"-c config_file='%s' -c hba_file='%s' -c ident_file='%s' -c data_directory='%s' -p %d -k '%s' -c listen_addresses='' -c archive_mode=off",
+		verifyConfPath,
+		verifyHbaPath,
+		verifyIdentPath,
+		drillDir,
+		drillPort,
+		drillDir,
+	)
 	var startRes exec.CommandResult
+
+	startAttempted = true
 	if os.Geteuid() == 0 {
 		startRes, err = m.Runner.Run(ctx, "runuser", "-u", "postgres", "--", pgCtlBin, "-D", drillDir, "-l", logPath, "-o", pgOptions, "-w", "start")
 	} else {
@@ -239,44 +317,65 @@ func (m *Manager) RunDrill(ctx context.Context, opts DrillOptions) (DrillReport,
 			errMsg = fmt.Sprintf("%s\nServer log:\n%s", errMsg, string(logData))
 		}
 		report.Error = &domain.OpError{
-			Code:    "drill_startup_failed",
+			Code:    domain.ErrCodeDrillStartupFailed,
 			Message: fmt.Sprintf("isolated cluster startup failed (code %d): %s", startRes.ExitCode, errMsg),
 			Detail:  errMsg,
 		}
 		return report, report.Error
 	}
 
-	// 5. Connect and verify data integrity
+	// 5. Connect and verify data integrity bounded by verifyCtx
 	connStr := fmt.Sprintf("host=%s port=%d user=postgres dbname=postgres sslmode=disable", drillDir, drillPort)
 	connector := m.Connector
 	if connector == nil {
 		connector = postgres.DefaultConnector
 	}
 
-	connCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
+	verifyCtx, verifyCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer verifyCancel()
 
-	conn, connErr := connector(connCtx, connStr)
+	conn, connErr := connector(verifyCtx, connStr)
 	if connErr != nil {
 		report.Error = &domain.OpError{
-			Code:    "drill_connection_failed",
+			Code:    domain.ErrCodeDrillConnectionFailed,
 			Message: fmt.Sprintf("failed to connect to restored cluster: %v", connErr),
 		}
 		return report, report.Error
 	}
 	defer func() {
-		_ = conn.Close(ctx)
+		_ = conn.Close(context.Background())
 	}()
 
-	// Check 5a: isInRecovery (must be false after PITR/recovery complete)
-	var isInRecovery bool
-	_ = conn.QueryRow(ctx, "SELECT pg_is_in_recovery();").Scan(&isInRecovery)
-
-	// Check 5b: system_identifier
-	var restoredSysID string
-	if scanErr := conn.QueryRow(ctx, postgres.QuerySystemIdentifier).Scan(&restoredSysID); scanErr != nil {
+	// P0-2: Check 5a: isInRecovery must be queried and become false (cluster promoted)
+	isInRecovery := true
+	for {
+		var scanErr error
+		if scanErr = conn.QueryRow(verifyCtx, "SELECT pg_is_in_recovery();").Scan(&isInRecovery); scanErr == nil && !isInRecovery {
+			break
+		}
+		select {
+		case <-verifyCtx.Done():
+			report.Error = &domain.OpError{
+				Code:    domain.ErrCodeDrillVerifyFailed,
+				Message: "timeout or cancellation while awaiting cluster promotion",
+			}
+			return report, report.Error
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if isInRecovery {
 		report.Error = &domain.OpError{
-			Code:    "drill_verification_failed",
+			Code:    domain.ErrCodeDrillVerifyFailed,
+			Message: "restored cluster remains in recovery mode (pg_is_in_recovery() == true); promote failed",
+		}
+		return report, report.Error
+	}
+
+	// Check 5b: system_identifier must query successfully and match active cluster
+	var restoredSysID string
+	if scanErr := conn.QueryRow(verifyCtx, postgres.QuerySystemIdentifier).Scan(&restoredSysID); scanErr != nil {
+		report.Error = &domain.OpError{
+			Code:    domain.ErrCodeDrillVerifyFailed,
 			Message: fmt.Sprintf("failed to query system_identifier on restored cluster: %v", scanErr),
 		}
 		return report, report.Error
@@ -285,17 +384,22 @@ func (m *Manager) RunDrill(ctx context.Context, opts DrillOptions) (DrillReport,
 
 	if report.VerifiedSystemIdentifier != facts.Postgres.SystemIdentifier {
 		report.Error = &domain.OpError{
-			Code:    "drill_identity_mismatch",
+			Code:    domain.ErrCodeDrillIdentityMismatch,
 			Message: fmt.Sprintf("restored system_identifier mismatch (%s != %s)", report.VerifiedSystemIdentifier, facts.Postgres.SystemIdentifier),
 		}
 		return report, report.Error
 	}
 
-	// Check 5c: database count
+	// Check 5c: database catalog query must succeed
 	var dbCount int
-	if scanErr := conn.QueryRow(ctx, "SELECT count(*) FROM pg_database;").Scan(&dbCount); scanErr == nil {
-		report.DatabaseCount = dbCount
+	if scanErr := conn.QueryRow(verifyCtx, "SELECT count(*) FROM pg_database;").Scan(&dbCount); scanErr != nil {
+		report.Error = &domain.OpError{
+			Code:    domain.ErrCodeDrillVerifyFailed,
+			Message: fmt.Sprintf("failed to query database catalog on restored cluster: %v", scanErr),
+		}
+		return report, report.Error
 	}
+	report.DatabaseCount = dbCount
 
 	rto := time.Since(startTime)
 	report.RTOSeconds = int64(rto.Seconds())
@@ -304,15 +408,53 @@ func (m *Manager) RunDrill(ctx context.Context, opts DrillOptions) (DrillReport,
 	}
 	report.FinishedAt = time.Now().UTC()
 
-	// 6. Stop temporary cluster
+	// P0-1: 6. Stop temporary cluster with bounded context and synchronous retry.
+	// Invariant: NEVER write success evidence without positive stop proof!
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stopCancel()
+
+	var stopRes exec.CommandResult
+	var stopErr error
 	if os.Geteuid() == 0 {
-		_, _ = m.Runner.Run(ctx, "runuser", "-u", "postgres", "--", pgCtlBin, "-D", drillDir, "stop", "-m", "immediate")
+		stopRes, stopErr = m.Runner.Run(stopCtx, "runuser", "-u", "postgres", "--", pgCtlBin, "-D", drillDir, "stop", "-m", "immediate")
 	} else {
-		_, _ = m.Runner.Run(ctx, pgCtlBin, "-D", drillDir, "stop", "-m", "immediate")
+		stopRes, stopErr = m.Runner.Run(stopCtx, pgCtlBin, "-D", drillDir, "stop", "-m", "immediate")
 	}
 
-	// 7. Persist drill record into state file (/var/lib/pgsafe/drill.json)
+	if stopErr == nil && stopRes.ExitCode == 0 {
+		stopProven = true
+	} else {
+		// Bounded synchronous retry
+		time.Sleep(500 * time.Millisecond)
+		retryCtx, retryCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer retryCancel()
+		if os.Geteuid() == 0 {
+			stopRes, stopErr = m.Runner.Run(retryCtx, "runuser", "-u", "postgres", "--", pgCtlBin, "-D", drillDir, "stop", "-m", "immediate")
+		} else {
+			stopRes, stopErr = m.Runner.Run(retryCtx, pgCtlBin, "-D", drillDir, "stop", "-m", "immediate")
+		}
+		if stopErr == nil && stopRes.ExitCode == 0 {
+			stopProven = true
+		}
+	}
+
+	if !stopProven {
+		errMsg := strings.TrimSpace(string(stopRes.Stderr))
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(string(stopRes.Stdout))
+		}
+		report.Error = &domain.OpError{
+			Code:    domain.ErrCodeDrillStopFailed,
+			Message: fmt.Sprintf("failed to positively stop verification cluster (code %d): %s; workspace preserved at %s", stopRes.ExitCode, errMsg, drillDir),
+		}
+		report.Status = "failed"
+		report.RecoveryStatus = domain.RecoveryUnsafe
+		return report, report.Error
+	}
+
+	// P0-1: 7. Persist drill record into state file atomically with fsync ONLY AFTER STOP IS POSITIVELY PROVEN!
 	drillRecord := recovery.StoredDrillState{
+		SchemaVersion:    recovery.CurrentDrillSchemaVersion,
 		Status:           "success",
 		FinishedAt:       report.FinishedAt,
 		RTOSeconds:       report.RTOSeconds,
@@ -321,40 +463,64 @@ func (m *Manager) RunDrill(ctx context.Context, opts DrillOptions) (DrillReport,
 		ToolVersion:      m.ToolVersion,
 	}
 
-	if recordBytes, jsonErr := json.MarshalIndent(drillRecord, "", "  "); jsonErr == nil {
-		_ = os.MkdirAll(filepath.Dir(statePath), 0755)
-		_ = os.WriteFile(statePath, recordBytes, 0644)
+	if persistErr := recovery.WriteDrillState(statePath, drillRecord); persistErr != nil {
+		report.Error = &domain.OpError{
+			Code:    domain.ErrCodeDrillPersistFailed,
+			Message: fmt.Sprintf("failed to persist recovery drill evidence to %s: %v", statePath, persistErr),
+		}
+		return report, report.Error
 	}
 
-	// 8. Post-drill evaluation -> SAFE!
+	// 8. Post-drill evaluation: never synthesize SAFE on error!
 	postFacts, postErr := m.Discoverer.Discover(ctx)
-	if postErr == nil {
-		evaluator := m.Evaluator
-		if evaluator == nil {
-			evaluator = health.DefaultEvaluator{ToolVersion: m.ToolVersion}
+	if postErr != nil {
+		report.RecoveryStatus = domain.RecoveryDegraded
+		report.Error = &domain.OpError{
+			Code:    domain.ErrCodeDrillPostDiscovery,
+			Message: fmt.Sprintf("post-drill discovery failed: %v", postErr),
 		}
-		healthReport := evaluator.Evaluate(postFacts)
-		report.RecoveryStatus = healthReport.Status
-	} else {
-		report.RecoveryStatus = domain.RecoverySafe
+		return report, report.Error
 	}
+
+	evaluator := m.Evaluator
+	if evaluator == nil {
+		evaluator = health.DefaultEvaluator{ToolVersion: m.ToolVersion}
+	}
+	healthReport := evaluator.Evaluate(postFacts)
+	report.RecoveryStatus = healthReport.Status
 
 	report.Status = "success"
 	return report, nil
 }
 
-func findFreePort(preferred int) (int, error) {
-	for p := preferred; p < preferred+100; p++ {
-		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
-		if err == nil {
-			_ = ln.Close()
-			return p, nil
-		}
-	}
-	return 0, errors.New("no free port available")
-}
-
 func (m *Manager) ParseInt(s string) int {
 	v, _ := strconv.Atoi(s)
 	return v
+}
+
+func mapDrillInspectError(err *domain.OpError) *domain.OpError {
+	if err == nil {
+		return nil
+	}
+	switch err.Code {
+	case domain.ErrCodeTargetClusterMismatch:
+		return &domain.OpError{
+			Code:    domain.ErrCodeDrillIdentityMismatch,
+			Message: err.Message,
+		}
+	case "backup_not_found":
+		return &domain.OpError{
+			Code:    "no_backups_found",
+			Message: err.Message,
+		}
+	case "backup_inspection_failed", "stanza_status_unhealthy":
+		return &domain.OpError{
+			Code:    "restore_execution_failed",
+			Message: err.Message,
+		}
+	case domain.ErrCodeDrillTablespacesUnsupported:
+		return err
+	default:
+		return err
+	}
 }

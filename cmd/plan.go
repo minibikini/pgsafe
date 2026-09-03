@@ -15,7 +15,6 @@ import (
 )
 
 var (
-	planJSON          bool
 	planStanza        string
 	planRepoType      string
 	planS3Bucket      string
@@ -105,7 +104,7 @@ var planCmd = &cobra.Command{
 
 		state, err := discoverer.DiscoverPlanningState(cmd.Context(), domain.ManagedConfFilePath, desiredCfg.Repository)
 		if err != nil {
-			if planJSON {
+			if jsonOutput {
 				_ = output.RenderErrorJSON(cmd.OutOrStdout(), err)
 			}
 			fmt.Fprintf(os.Stderr, "pgsafe error: %v\n", err)
@@ -116,7 +115,7 @@ var planCmd = &cobra.Command{
 
 		changes, err := purePlanner.Plan(state, desiredCfg)
 		if err != nil {
-			if planJSON {
+			if jsonOutput {
 				_ = output.RenderErrorJSON(cmd.OutOrStdout(), err)
 			}
 			fmt.Fprintf(os.Stderr, "planning error: %v\n", err)
@@ -137,7 +136,7 @@ var planCmd = &cobra.Command{
 			SchedulePostcondition:   changes.SchedulePostcondition,
 		}
 
-		if planJSON {
+		if jsonOutput {
 			if err := output.RenderPlanJSON(cmd.OutOrStdout(), doc); err != nil {
 				fmt.Fprintf(os.Stderr, "error rendering JSON: %v\n", err)
 				return ExitCodeError{Code: 3}
@@ -154,7 +153,6 @@ var planCmd = &cobra.Command{
 }
 
 func init() {
-	planCmd.Flags().BoolVar(&planJSON, "json", false, "Output plan in structured JSON format")
 	planCmd.Flags().StringVar(&planStanza, "stanza", "", "pgBackRest stanza name (defaults to resolved cluster name)")
 	planCmd.Flags().StringVar(&planRepoType, "repo-type", "", "Repository type ('s3' or 'posix')")
 	planCmd.Flags().StringVar(&planS3Bucket, "s3-bucket", "", "S3 bucket name")

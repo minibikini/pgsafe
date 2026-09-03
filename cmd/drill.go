@@ -9,10 +9,8 @@ import (
 )
 
 var (
-	drillJSON      bool
-	drillStanza    string
-	drillPort      int
-	drillStatePath string
+	drillStanza string
+	drillPort   int
 )
 
 var drillCmd = &cobra.Command{
@@ -23,14 +21,13 @@ var drillCmd = &cobra.Command{
 		manager := drill.NewManager(runner, version)
 
 		opts := drill.DrillOptions{
-			Stanza:    drillStanza,
-			Port:      drillPort,
-			StatePath: drillStatePath,
+			Stanza: drillStanza,
+			Port:   drillPort,
 		}
 
 		report, err := manager.RunDrill(cmd.Context(), opts)
 
-		if drillJSON {
+		if jsonOutput {
 			_ = output.RenderDrillJSON(cmd.OutOrStdout(), report)
 		} else {
 			_ = output.RenderDrill(cmd.OutOrStdout(), report)
@@ -57,10 +54,8 @@ var drillCmd = &cobra.Command{
 }
 
 func init() {
-	drillCmd.Flags().BoolVar(&drillJSON, "json", false, "Output recovery drill report in structured JSON format")
 	drillCmd.Flags().StringVarP(&drillStanza, "stanza", "s", "", "pgBackRest stanza name")
 	drillCmd.Flags().IntVarP(&drillPort, "port", "p", 0, "Specific port for isolated drill cluster (default auto-select)")
-	drillCmd.Flags().StringVar(&drillStatePath, "state-path", "", "Custom path for drill state file")
 
 	rootCmd.AddCommand(drillCmd)
 }

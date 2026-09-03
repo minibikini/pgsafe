@@ -1,6 +1,7 @@
 package health
 
 import (
+	"strconv"
 	"time"
 
 	"github.com/minibikini/pgsafe/internal/domain"
@@ -87,7 +88,7 @@ func (e DefaultEvaluator) Evaluate(facts domain.Facts) domain.Report {
 	checks = append(checks, evaluatePgBackRestBackups(facts, now)...)
 
 	// 12. Recovery drill
-	checks = append(checks, evaluateRecoveryDrill(facts, now))
+	checks = append(checks, evaluateRecoveryDrill(facts, now)...)
 
 	// Derive top-level status
 	var hasFail, hasWarn bool
@@ -103,7 +104,7 @@ func (e DefaultEvaluator) Evaluate(facts domain.Facts) domain.Report {
 	var status domain.RecoveryStatus
 	if hasFail {
 		status = domain.RecoveryUnsafe
-	} else if hasWarn || facts.Recovery.LastDrill == nil {
+	} else if hasWarn || facts.Recovery.LastDrill == nil || !isRecoveryProven(facts, now) {
 		status = domain.RecoveryDegraded
 	} else {
 		status = domain.RecoverySafe
@@ -118,3 +119,60 @@ func (e DefaultEvaluator) Evaluate(facts domain.Facts) domain.Report {
 		Checks:        checks,
 	}
 }
+
+// IsStructurallyValidDrillEvidence checks whether a DrillFacts object satisfies minimum structural invariants.
+func IsStructurallyValidDrillEvidence(ld *domain.DrillFacts, now time.Time) bool {
+	if ld == nil {
+		return false
+	}
+	if ld.SchemaVersion != 1 {
+		return false
+	}
+	if ld.Status != "success" {
+		return false
+	}
+	if ld.FinishedAt.IsZero() {
+		return false
+	}
+	if ld.FinishedAt.After(now.Add(2 * time.Minute)) {
+		return false
+	}
+	if ld.RTOSeconds <= 0 {
+		return false
+	}
+	if ld.SystemIdentifier == "" {
+		return false
+	}
+	if _, err := strconv.ParseUint(ld.SystemIdentifier, 10, 64); err != nil {
+		return false
+	}
+	if ld.BackupLabel == "" {
+		return false
+	}
+	if ld.ToolVersion == "" {
+		return false
+	}
+	return true
+}
+
+func isRecoveryProven(facts domain.Facts, now time.Time) bool {
+	if facts.Recovery.InspectionError != "" || facts.Recovery.LastDrill == nil {
+		return false
+	}
+	ld := facts.Recovery.LastDrill
+	if !IsStructurallyValidDrillEvidence(ld, now) {
+		return false
+	}
+	if facts.Postgres.SystemIdentifier != "" && ld.SystemIdentifier != facts.Postgres.SystemIdentifier {
+		return false
+	}
+	backupFound := false
+	for _, b := range facts.PgBackRest.Backups {
+		if b.Label == ld.BackupLabel {
+			backupFound = true
+			break
+		}
+	}
+	return backupFound
+}
+

@@ -48,6 +48,10 @@ type OperationResult struct {
 	Error  *ApplyError              `json:"error,omitempty"`
 }
 
+const (
+	ApplyReportSchemaVersion = 1
+)
+
 type ApplyReport struct {
 	SchemaVersion       int                      `json:"schema_version"`
 	PlanID              string                   `json:"plan_id"`
@@ -59,6 +63,19 @@ type ApplyReport struct {
 	ConfigurationStatus string                   `json:"configuration_status"` // "converged" or "diverged"
 	RecoveryStatus      domain.RecoveryStatus    `json:"recovery_status"`      // "unsafe", "degraded", "safe"
 	Error               *ApplyError              `json:"error,omitempty"`
+}
+
+func NewApplyReport(planID string, target domain.ClusterIdentifier) ApplyReport {
+	return ApplyReport{
+		SchemaVersion:       ApplyReportSchemaVersion,
+		PlanID:              planID,
+		AppliedAt:           time.Now().UTC(),
+		Status:              ApplyStatusConverged,
+		MutationStarted:     false,
+		TargetCluster:       target,
+		ConfigurationStatus: "diverged",
+		RecoveryStatus:      domain.RecoveryUnsafe,
+	}
 }
 
 func CalculatePlanID(doc domain.PlanDocument) string {

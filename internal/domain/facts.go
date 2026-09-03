@@ -76,13 +76,38 @@ type BackupFacts struct {
 	SizeBytes int64     `json:"size_bytes,omitempty"`
 }
 
+// FindLatestBackup deterministically selects the latest backup by StoppedAt timestamp
+// with a deterministic backup label tie-break.
+func FindLatestBackup(backups []BackupFacts) *BackupFacts {
+	var latest *BackupFacts
+	for i := range backups {
+		b := &backups[i]
+		if latest == nil {
+			latest = b
+			continue
+		}
+		if b.StoppedAt.After(latest.StoppedAt) {
+			latest = b
+		} else if b.StoppedAt.Equal(latest.StoppedAt) {
+			if b.Label > latest.Label {
+				latest = b
+			}
+		}
+	}
+	return latest
+}
+
 type RecoveryFacts struct {
 	LastDrill       *DrillFacts `json:"last_drill,omitempty"`
 	InspectionError string      `json:"inspection_error,omitempty"`
 }
 
 type DrillFacts struct {
-	Status     string    `json:"status"`
-	FinishedAt time.Time `json:"finished_at"`
-	RTOSeconds int64     `json:"rto_seconds"`
+	SchemaVersion    int       `json:"schema_version,omitempty"`
+	Status           string    `json:"status"`
+	FinishedAt       time.Time `json:"finished_at"`
+	RTOSeconds       int64     `json:"rto_seconds"`
+	SystemIdentifier string    `json:"system_identifier,omitempty"`
+	BackupLabel      string    `json:"backup_label,omitempty"`
+	ToolVersion      string    `json:"tool_version,omitempty"`
 }

@@ -78,8 +78,54 @@ func TestRenderStatus_Human(t *testing.T) {
 	if !strings.Contains(out, "RECOVERY: UNSAFE") {
 		t.Errorf("expected output to contain RECOVERY: UNSAFE")
 	}
-	if !strings.Contains(out, "WAL archive        disabled") {
+	if !strings.Contains(out, "WAL archive") || !strings.Contains(out, "disabled") {
 		t.Errorf("expected output to contain WAL archive disabled")
+	}
+	if !strings.Contains(out, "Last verified recovery") {
+		t.Errorf("expected output to contain Last verified recovery")
+	}
+	if !strings.Contains(out, "Verified backup label") {
+		t.Errorf("expected output to contain Verified backup label")
+	}
+}
+
+func TestRenderStatus_ForeignOrMissingDrill_NeverVerified(t *testing.T) {
+	report := domain.Report{
+		Status: domain.RecoveryUnsafe,
+		Facts: domain.Facts{
+			Postgres: domain.PostgresFacts{
+				Running:          true,
+				Version:          "18.2",
+				SystemIdentifier: "1111111111",
+			},
+			PgBackRest: domain.PgBackRestFacts{
+				Backups: []domain.BackupFacts{
+					{Label: "20260901-100000F"},
+				},
+			},
+			Recovery: domain.RecoveryFacts{
+				LastDrill: &domain.DrillFacts{
+					SchemaVersion:    1,
+					Status:           "success",
+					FinishedAt:       time.Now().UTC(),
+					SystemIdentifier: "9999999999", // Foreign cluster!
+					BackupLabel:      "20260901-100000F",
+				},
+			},
+		},
+	}
+
+	var buf bytes.Buffer
+	if err := output.RenderStatus(&buf, report); err != nil {
+		t.Fatalf("RenderStatus failed: %v", err)
+	}
+	out := buf.String()
+
+	if !strings.Contains(out, "never") {
+		t.Errorf("expected Last verified recovery to be never for foreign drill, got:\n%s", out)
+	}
+	if !strings.Contains(out, "none") {
+		t.Errorf("expected Verified backup label to be none for foreign drill, got:\n%s", out)
 	}
 }
 

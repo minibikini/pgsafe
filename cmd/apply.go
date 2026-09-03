@@ -17,7 +17,6 @@ import (
 )
 
 var (
-	applyJSON          bool
 	applyDryRun        bool
 	applyPlanFile      string
 	applyStanza        string
@@ -52,7 +51,7 @@ var applyCmd = &cobra.Command{
 					Code:    "plan_file_read_failed",
 					Message: fmt.Sprintf("failed to read plan file %s: %v", applyPlanFile, err),
 				}
-				if applyJSON {
+				if jsonOutput {
 					_ = output.RenderErrorJSON(cmd.OutOrStdout(), appErr)
 				} else {
 					fmt.Fprintf(os.Stderr, "apply error: %v\n", appErr)
@@ -65,7 +64,7 @@ var applyCmd = &cobra.Command{
 					Code:    "plan_file_parse_failed",
 					Message: fmt.Sprintf("failed to parse plan JSON: %v", err),
 				}
-				if applyJSON {
+				if jsonOutput {
 					_ = output.RenderErrorJSON(cmd.OutOrStdout(), appErr)
 				} else {
 					fmt.Fprintf(os.Stderr, "apply error: %v\n", appErr)
@@ -141,7 +140,7 @@ var applyCmd = &cobra.Command{
 
 			state, err := discoverer.DiscoverPlanningState(cmd.Context(), domain.ManagedConfFilePath, desiredCfg.Repository)
 			if err != nil {
-				if applyJSON {
+				if jsonOutput {
 					_ = output.RenderErrorJSON(cmd.OutOrStdout(), err)
 				}
 				fmt.Fprintf(os.Stderr, "pgsafe error: %v\n", err)
@@ -152,7 +151,7 @@ var applyCmd = &cobra.Command{
 
 			changes, err := purePlanner.Plan(state, desiredCfg)
 			if err != nil {
-				if applyJSON {
+				if jsonOutput {
 					_ = output.RenderErrorJSON(cmd.OutOrStdout(), err)
 				}
 				fmt.Fprintf(os.Stderr, "planning error: %v\n", err)
@@ -178,7 +177,7 @@ var applyCmd = &cobra.Command{
 			DryRun: applyDryRun,
 		})
 
-		if applyJSON {
+		if jsonOutput {
 			_ = output.RenderApplyJSON(cmd.OutOrStdout(), report)
 		} else {
 			_ = output.RenderApply(cmd.OutOrStdout(), report)
@@ -196,7 +195,6 @@ var applyCmd = &cobra.Command{
 }
 
 func init() {
-	applyCmd.Flags().BoolVar(&applyJSON, "json", false, "Output apply report in structured JSON format")
 	applyCmd.Flags().BoolVar(&applyDryRun, "dry-run", false, "Validate preconditions without mutating system")
 	applyCmd.Flags().StringVar(&applyPlanFile, "plan", "", "Path to saved plan JSON file")
 	applyCmd.Flags().StringVar(&applyStanza, "stanza", "", "pgBackRest stanza name")

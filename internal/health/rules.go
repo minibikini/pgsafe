@@ -308,12 +308,10 @@ func evaluatePgBackRestBackups(facts domain.Facts, now time.Time) []domain.Check
 		},
 	}
 
-	// Find latest backup
-	var latest domain.BackupFacts
-	for _, b := range facts.PgBackRest.Backups {
-		if b.StoppedAt.After(latest.StoppedAt) {
-			latest = b
-		}
+	// Find latest backup using deterministic selector
+	latest := domain.FindLatestBackup(facts.PgBackRest.Backups)
+	if latest == nil {
+		return results
 	}
 
 	age := now.Sub(latest.StoppedAt)
@@ -336,39 +334,136 @@ func evaluatePgBackRestBackups(facts domain.Facts, now time.Time) []domain.Check
 	return results
 }
 
-func evaluateRecoveryDrill(facts domain.Facts, now time.Time) domain.CheckResult {
+func evaluateRecoveryDrill(facts domain.Facts, now time.Time) []domain.CheckResult {
+	if facts.Recovery.InspectionError != "" {
+		return []domain.CheckResult{
+			{
+				ID:       "recovery.drill_evidence",
+				Status:   domain.CheckFail,
+				Summary:  fmt.Sprintf("Recovery drill evidence invalid: %s", facts.Recovery.InspectionError),
+				Actual:   facts.Recovery.InspectionError,
+				Expected: "valid drill state",
+			},
+		}
+	}
+
 	if facts.Recovery.LastDrill == nil {
-		return domain.CheckResult{
-			ID:      "recovery.drill_exists",
-			Status:  domain.CheckSkip,
-			Summary: "Recovery drill unavailable",
+		return []domain.CheckResult{
+			{
+				ID:      "recovery.drill_exists",
+				Status:  domain.CheckSkip,
+				Summary: "Recovery drill unavailable",
+			},
 		}
 	}
 
-	if facts.Recovery.LastDrill.Status != "success" && facts.Recovery.LastDrill.Status != "pass" {
-		return domain.CheckResult{
-			ID:       "recovery.drill_exists",
+	ld := facts.Recovery.LastDrill
+	var results []domain.CheckResult
+
+	// 0. Structural validity (schema, tool_version, rto, timestamp)
+	if ld.SchemaVersion != 1 || ld.ToolVersion == "" || ld.RTOSeconds <= 0 || ld.FinishedAt.IsZero() || ld.FinishedAt.After(now.Add(2*time.Minute)) {
+		results = append(results, domain.CheckResult{
+			ID:       "recovery.drill_evidence",
 			Status:   domain.CheckFail,
-			Summary:  fmt.Sprintf("Last recovery drill failed with status '%s'", facts.Recovery.LastDrill.Status),
-			Actual:   facts.Recovery.LastDrill.Status,
-			Expected: "success",
+			Summary:  "Recovery drill evidence is structurally invalid or incomplete",
+			Actual:   "invalid drill state",
+			Expected: "valid drill state schema v1",
+		})
+	}
+
+	// 1. Status
+	if ld.Status != "success" {
+		return []domain.CheckResult{
+			{
+				ID:       "recovery.drill_exists",
+				Status:   domain.CheckFail,
+				Summary:  fmt.Sprintf("Last recovery drill failed with status '%s'", ld.Status),
+				Actual:   ld.Status,
+				Expected: "success",
+			},
 		}
 	}
 
-	age := now.Sub(facts.Recovery.LastDrill.FinishedAt)
+	// 2. Identity binding
+	if ld.SystemIdentifier == "" {
+		results = append(results, domain.CheckResult{
+			ID:       "recovery.drill_identity",
+			Status:   domain.CheckWarn,
+			Summary:  "Recovery drill evidence missing system_identifier (unverified cluster identity)",
+			Actual:   "",
+			Expected: facts.Postgres.SystemIdentifier,
+		})
+	} else if facts.Postgres.SystemIdentifier != "" && ld.SystemIdentifier != facts.Postgres.SystemIdentifier {
+		results = append(results, domain.CheckResult{
+			ID:       "recovery.drill_identity",
+			Status:   domain.CheckFail,
+			Summary:  fmt.Sprintf("Recovery drill cluster identity mismatch (%s != %s)", ld.SystemIdentifier, facts.Postgres.SystemIdentifier),
+			Actual:   ld.SystemIdentifier,
+			Expected: facts.Postgres.SystemIdentifier,
+		})
+	} else {
+		results = append(results, domain.CheckResult{
+			ID:       "recovery.drill_identity",
+			Status:   domain.CheckPass,
+			Summary:  fmt.Sprintf("Recovery drill cluster identity verified (%s)", ld.SystemIdentifier),
+			Actual:   ld.SystemIdentifier,
+			Expected: ld.SystemIdentifier,
+		})
+	}
+
+	// 3. Backup binding and existence in repository
+	if ld.BackupLabel == "" {
+		results = append(results, domain.CheckResult{
+			ID:       "recovery.drill_backup",
+			Status:   domain.CheckWarn,
+			Summary:  "Recovery drill evidence missing backup label",
+			Actual:   "",
+			Expected: "valid backup label",
+		})
+	} else {
+		backupFound := false
+		for _, b := range facts.PgBackRest.Backups {
+			if b.Label == ld.BackupLabel {
+				backupFound = true
+				break
+			}
+		}
+		if !backupFound {
+			results = append(results, domain.CheckResult{
+				ID:       "recovery.drill_backup",
+				Status:   domain.CheckWarn,
+				Summary:  fmt.Sprintf("Verified backup %s no longer exists in repository", ld.BackupLabel),
+				Actual:   ld.BackupLabel,
+				Expected: "existing backup in repository",
+			})
+		} else {
+			results = append(results, domain.CheckResult{
+				ID:       "recovery.drill_backup",
+				Status:   domain.CheckPass,
+				Summary:  fmt.Sprintf("Recovery drill verified backup exists: %s", ld.BackupLabel),
+				Actual:   ld.BackupLabel,
+				Expected: ld.BackupLabel,
+			})
+		}
+	}
+
+	// 4. Age
+	age := now.Sub(ld.FinishedAt)
 	if age > 30*24*time.Hour {
-		return domain.CheckResult{
+		results = append(results, domain.CheckResult{
 			ID:      "recovery.drill_age",
 			Status:  domain.CheckWarn,
 			Summary: fmt.Sprintf("Last recovery drill is %d days old", int(age.Hours()/24)),
-			Actual:  facts.Recovery.LastDrill.FinishedAt.Format(time.RFC3339),
-		}
+			Actual:  ld.FinishedAt.Format(time.RFC3339),
+		})
 	}
 
-	return domain.CheckResult{
+	results = append(results, domain.CheckResult{
 		ID:      "recovery.drill_exists",
 		Status:  domain.CheckPass,
-		Summary: fmt.Sprintf("Recovery drill verified at %s", facts.Recovery.LastDrill.FinishedAt.Format(time.RFC3339)),
-		Actual:  facts.Recovery.LastDrill.FinishedAt.Format(time.RFC3339),
-	}
+		Summary: fmt.Sprintf("Recovery drill verified at %s", ld.FinishedAt.Format(time.RFC3339)),
+		Actual:  ld.FinishedAt.Format(time.RFC3339),
+	})
+
+	return results
 }

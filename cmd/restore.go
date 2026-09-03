@@ -10,7 +10,6 @@ import (
 )
 
 var (
-	restoreJSON   bool
 	restoreStanza string
 	restoreBackup string
 	restoreTarget string
@@ -33,7 +32,7 @@ var restoreCmd = &cobra.Command{
 
 		report, err := manager.RunRestore(cmd.Context(), opts)
 
-		if restoreJSON {
+		if jsonOutput {
 			_ = output.RenderRestoreJSON(cmd.OutOrStdout(), report)
 		} else {
 			_ = output.RenderRestore(cmd.OutOrStdout(), report)
@@ -53,7 +52,6 @@ var restoreCmd = &cobra.Command{
 }
 
 func init() {
-	restoreCmd.Flags().BoolVar(&restoreJSON, "json", false, "Output restore report in structured JSON format")
 	restoreCmd.Flags().StringVar(&restoreTarget, "target", "", "Target directory for restored cluster")
 	restoreCmd.Flags().StringVarP(&restoreBackup, "backup", "b", "", "Specific backup label to restore (default latest)")
 	restoreCmd.Flags().StringVarP(&restoreStanza, "stanza", "s", "", "pgBackRest stanza name")

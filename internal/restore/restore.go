@@ -58,7 +58,7 @@ func NewManager(runner exec.CommandRunner, version string) *Manager {
 	}
 }
 
-func validateAutoConf(content, cleanTarget, stanza string) *domain.OpError {
+func ValidateAutoConf(content, cleanTarget, stanza string) *domain.OpError {
 	scanner := bufio.NewScanner(strings.NewReader(content))
 	var foundRestoreCommand, foundRecoveryTarget, foundTargetAction bool
 
@@ -82,7 +82,7 @@ func validateAutoConf(content, cleanTarget, stanza string) *domain.OpError {
 		case "restore_command":
 			// Strict character whitelist for restore_command: reject any shell control operators
 			for _, r := range valClean {
-				if !isSafeRestoreCommandChar(r) {
+				if !IsSafeRestoreCommandChar(r) {
 					return &domain.OpError{
 						Code:    "restored_config_unsafe",
 						Message: fmt.Sprintf("restore_command in postgresql.auto.conf contains disallowed character %q", r),
@@ -295,7 +295,7 @@ func (m *Manager) RunRestore(ctx context.Context, opts RestoreOptions) (RestoreR
 		}
 	} else {
 		// Default to latest usable backup (evaluated by StoppedAt timestamp + label tie-break)
-		latest := findLatestBackup(facts.PgBackRest.Backups)
+		latest := domain.FindLatestBackup(facts.PgBackRest.Backups)
 		selectedBackup = latest.Label
 	}
 	report.BackupLabel = selectedBackup
@@ -315,120 +315,17 @@ func (m *Manager) RunRestore(ctx context.Context, opts RestoreOptions) (RestoreR
 	// - selected backup references a valid database generation (database.id > 0)
 	// - that exact DB generation exists in stanza.db[] and its system_identifier equals active cluster
 	// - backup has zero user tablespaces
-	infoArgs := []string{"pgbackrest", "--stanza=" + stanza, "--set=" + selectedBackup, "--output=json", "info"}
-	var infoRes exec.CommandResult
-	if os.Geteuid() == 0 {
-		cmdArgs := append([]string{"runuser", "-u", "postgres", "--"}, infoArgs...)
-		infoRes, err = m.Runner.Run(ctx, cmdArgs[0], cmdArgs[1:]...)
-	} else {
-		infoRes, err = m.Runner.Run(ctx, infoArgs[0], infoArgs[1:]...)
-	}
-
-	if err != nil || infoRes.ExitCode != 0 {
-		errMsg := strings.TrimSpace(string(infoRes.Stderr))
-		if errMsg == "" {
-			errMsg = strings.TrimSpace(string(infoRes.Stdout))
-		}
-		report.Error = &domain.OpError{
-			Code:    "backup_inspection_failed",
-			Message: fmt.Sprintf("failed to inspect backup %s metadata (code %d): %s", selectedBackup, infoRes.ExitCode, errMsg),
-		}
-		return report, report.Error
-	}
-
-	var stanzaInfoList []pgbackrest.StanzaInfo
-	if jsonErr := json.Unmarshal(infoRes.Stdout, &stanzaInfoList); jsonErr != nil || len(stanzaInfoList) == 0 {
-		report.Error = &domain.OpError{
-			Code:    "backup_inspection_failed",
-			Message: fmt.Sprintf("pgbackrest info returned empty or invalid metadata for stanza %s", stanza),
-		}
-		return report, report.Error
-	}
-
-	var matchedStanza *pgbackrest.StanzaInfo
-	for i := range stanzaInfoList {
-		if stanzaInfoList[i].Name == stanza {
-			matchedStanza = &stanzaInfoList[i]
-			break
-		}
-	}
-
-	if matchedStanza == nil {
-		report.Error = &domain.OpError{
-			Code:    domain.ErrCodeTargetClusterMismatch,
-			Message: fmt.Sprintf("exact stanza %q not found in pgbackrest repository metadata", stanza),
-		}
-		return report, report.Error
-	}
-
-	if matchedStanza.Status.Code != 0 {
-		report.Error = &domain.OpError{
-			Code:    "stanza_status_unhealthy",
-			Message: fmt.Sprintf("pgbackrest stanza %s status is unhealthy: %s (code %d)", stanza, matchedStanza.Status.Message, matchedStanza.Status.Code),
-		}
-		return report, report.Error
-	}
-
-	// Positively locate selected backup
-	var matchedBackup *pgbackrest.BackupInfo
-	for i := range matchedStanza.Backup {
-		if matchedStanza.Backup[i].Label == selectedBackup {
-			matchedBackup = &matchedStanza.Backup[i]
-			break
-		}
-	}
-	if matchedBackup == nil {
-		report.Error = &domain.OpError{
-			Code:    "backup_not_found",
-			Message: fmt.Sprintf("backup %s not found in pgbackrest stanza %s metadata", selectedBackup, stanza),
-		}
-		return report, report.Error
-	}
-
-	// Positively verify database reference in selected backup
-	if matchedBackup.Database.ID <= 0 {
-		report.Error = &domain.OpError{
-			Code:    domain.ErrCodeTargetClusterMismatch,
-			Message: fmt.Sprintf("backup %s metadata is missing database generation reference (database.id <= 0)", selectedBackup),
-		}
-		return report, report.Error
-	}
-
-	// Find the exact DB generation entry referenced by the selected backup
-	var referencedDB *pgbackrest.DBInfo
-	for i := range matchedStanza.DB {
-		if matchedStanza.DB[i].ID == matchedBackup.Database.ID {
-			referencedDB = &matchedStanza.DB[i]
-			break
-		}
-	}
-	if referencedDB == nil {
-		report.Error = &domain.OpError{
-			Code:    domain.ErrCodeTargetClusterMismatch,
-			Message: fmt.Sprintf("backup %s references database generation %d which is not found in stanza %s", selectedBackup, matchedBackup.Database.ID, stanza),
-		}
-		return report, report.Error
-	}
-
-	// That exact referenced DB generation system-id MUST match active cluster
-	if referencedDB.SystemID.String() != facts.Postgres.SystemIdentifier {
-		report.Error = &domain.OpError{
-			Code:    domain.ErrCodeTargetClusterMismatch,
-			Message: fmt.Sprintf("backup %s belongs to database generation %d (system_identifier %s) which does not match active cluster %s", selectedBackup, referencedDB.ID, referencedDB.SystemID.String(), facts.Postgres.SystemIdentifier),
-		}
-		return report, report.Error
-	}
-
-	// Positively verify tablespace state: zero user tablespaces allowed
-	if len(matchedBackup.Tablespace) > 0 {
-		var tsNames []string
-		for _, ts := range matchedBackup.Tablespace {
-			tsNames = append(tsNames, fmt.Sprintf("%s (%s)", ts.Name, ts.Destination))
-		}
-		report.Error = &domain.OpError{
-			Code:    "restore_tablespaces_unsupported",
-			Message: fmt.Sprintf("backup %s contains user tablespace(s) %s; user tablespaces are unsupported in v0.1 restore to guarantee zero mutation of original tablespace locations", selectedBackup, strings.Join(tsNames, ", ")),
-		}
+	_, inspectErr := InspectAndValidateBackup(
+		ctx,
+		m.Runner,
+		stanza,
+		selectedBackup,
+		facts.Postgres.SystemIdentifier,
+		true,
+		"restore_tablespaces_unsupported",
+	)
+	if inspectErr != nil {
+		report.Error = inspectErr
 		return report, report.Error
 	}
 
@@ -533,7 +430,7 @@ func (m *Manager) RunRestore(ctx context.Context, opts RestoreOptions) (RestoreR
 		}
 		return report, report.Error
 	}
-	if confErr := validateAutoConf(string(autoData), cleanTarget, stanza); confErr != nil {
+	if confErr := ValidateAutoConf(string(autoData), cleanTarget, stanza); confErr != nil {
 		report.Error = confErr
 		return report, report.Error
 	}
@@ -542,7 +439,7 @@ func (m *Manager) RunRestore(ctx context.Context, opts RestoreOptions) (RestoreR
 	restorePort := opts.Port
 	if restorePort <= 0 {
 		var portErr error
-		restorePort, portErr = findFreePort(5440)
+		restorePort, portErr = FindFreePort(5440)
 		if portErr != nil {
 			report.Error = &domain.OpError{
 				Code:    "port_allocation_failed",
@@ -552,52 +449,13 @@ func (m *Manager) RunRestore(ctx context.Context, opts RestoreOptions) (RestoreR
 		}
 	}
 
-	verifyConfPath := filepath.Join(cleanTarget, "pgsafe-verification.conf")
-	verifyHbaPath := filepath.Join(cleanTarget, "pgsafe-verification-hba.conf")
-	verifyIdentPath := filepath.Join(cleanTarget, "pgsafe-verification-ident.conf")
-	logPath := filepath.Join(cleanTarget, "postgresql.log")
-
-	// Dedicated pgsafe verification configs: strictly allowlisted, never trusting restored configs
-	verifyConfContent := fmt.Sprintf(
-		"# Dedicated pgsafe verification configuration\n"+
-			"listen_addresses = ''\n"+
-			"archive_mode = off\n"+
-			"port = %d\n"+
-			"unix_socket_directories = '%s'\n"+
-			"data_directory = '%s'\n"+
-			"hba_file = '%s'\n"+
-			"ident_file = '%s'\n",
-		restorePort,
-		cleanTarget,
-		cleanTarget,
-		verifyHbaPath,
-		verifyIdentPath,
-	)
-
-	if err := os.WriteFile(verifyConfPath, []byte(verifyConfContent), 0600); err != nil {
+	verifyConfPath, verifyHbaPath, verifyIdentPath, logPath, confErr := WriteVerificationConfigs(cleanTarget, restorePort, m.Runner)
+	if confErr != nil {
 		report.Error = &domain.OpError{
 			Code:    "verification_config_failed",
-			Message: fmt.Sprintf("failed to write verification config: %v", err),
+			Message: fmt.Sprintf("failed to write verification config: %v", confErr),
 		}
 		return report, report.Error
-	}
-	if err := os.WriteFile(verifyHbaPath, []byte("local all all trust\nhost all all 127.0.0.1/32 trust\n"), 0600); err != nil {
-		report.Error = &domain.OpError{
-			Code:    "verification_config_failed",
-			Message: fmt.Sprintf("failed to write verification hba: %v", err),
-		}
-		return report, report.Error
-	}
-	if err := os.WriteFile(verifyIdentPath, []byte(""), 0600); err != nil {
-		report.Error = &domain.OpError{
-			Code:    "verification_config_failed",
-			Message: fmt.Sprintf("failed to write verification ident: %v", err),
-		}
-		return report, report.Error
-	}
-
-	if os.Geteuid() == 0 {
-		_, _ = m.Runner.Run(ctx, "chown", "postgres:postgres", verifyConfPath, verifyHbaPath, verifyIdentPath)
 	}
 
 	// Runtime overrides: launch postgres with explicit config_file pointing to our dedicated verifyConfPath
@@ -899,26 +757,8 @@ func validateTargetPath(targetPath string, pgFacts domain.PostgresFacts) (string
 	return clean, nil
 }
 
-func findLatestBackup(backups []domain.BackupFacts) *domain.BackupFacts {
-	var latest *domain.BackupFacts
-	for i := range backups {
-		b := &backups[i]
-		if latest == nil {
-			latest = b
-			continue
-		}
-		if b.StoppedAt.After(latest.StoppedAt) {
-			latest = b
-		} else if b.StoppedAt.Equal(latest.StoppedAt) {
-			if b.Label > latest.Label {
-				latest = b
-			}
-		}
-	}
-	return latest
-}
-
-func findFreePort(preferred int) (int, error) {
+// FindFreePort searches for an available local TCP port starting at preferred.
+func FindFreePort(preferred int) (int, error) {
 	for p := preferred; p < preferred+100; p++ {
 		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
 		if err == nil {
@@ -936,10 +776,180 @@ func isSafeTargetChar(r rune) bool {
 		r == '/' || r == '_' || r == '-' || r == '.'
 }
 
-func isSafeRestoreCommandChar(r rune) bool {
+// IsSafeRestoreCommandChar validates characters within postgresql.auto.conf restore_command.
+func IsSafeRestoreCommandChar(r rune) bool {
 	return (r >= 'a' && r <= 'z') ||
 		(r >= 'A' && r <= 'Z') ||
 		(r >= '0' && r <= '9') ||
 		r == '/' || r == '_' || r == '-' || r == '.' ||
 		r == '%' || r == '=' || r == ' ' || r == '"' || r == '\''
+}
+
+// InspectAndValidateBackup inspects authoritative pgBackRest repository metadata for a selected backup.
+// It verifies:
+// - exact stanza exists and is healthy (status.code == 0)
+// - exact selected backup exists in repository metadata
+// - backup references a valid database generation (database.id > 0)
+// - referenced DB generation exists in stanza.db[]
+// - referenced generation system_identifier matches expectedSystemID
+// - if checkZeroTablespaces is true, verifies len(tablespace) == 0, failing with tablespaceErrCode if present
+func InspectAndValidateBackup(
+	ctx context.Context,
+	runner exec.CommandRunner,
+	stanza, selectedBackup, expectedSystemID string,
+	checkZeroTablespaces bool,
+	tablespaceErrCode string,
+) (*pgbackrest.BackupInfo, *domain.OpError) {
+	infoArgs := []string{"pgbackrest", "--stanza=" + stanza, "--set=" + selectedBackup, "--output=json", "info"}
+	var infoRes exec.CommandResult
+	var err error
+	if os.Geteuid() == 0 {
+		cmdArgs := append([]string{"runuser", "-u", "postgres", "--"}, infoArgs...)
+		infoRes, err = runner.Run(ctx, cmdArgs[0], cmdArgs[1:]...)
+	} else {
+		infoRes, err = runner.Run(ctx, infoArgs[0], infoArgs[1:]...)
+	}
+
+	if err != nil || infoRes.ExitCode != 0 {
+		errMsg := strings.TrimSpace(string(infoRes.Stderr))
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(string(infoRes.Stdout))
+		}
+		return nil, &domain.OpError{
+			Code:    "backup_inspection_failed",
+			Message: fmt.Sprintf("failed to inspect backup %s metadata (code %d): %s", selectedBackup, infoRes.ExitCode, errMsg),
+		}
+	}
+
+	var stanzaInfoList []pgbackrest.StanzaInfo
+	if jsonErr := json.Unmarshal(infoRes.Stdout, &stanzaInfoList); jsonErr != nil || len(stanzaInfoList) == 0 {
+		return nil, &domain.OpError{
+			Code:    "backup_inspection_failed",
+			Message: fmt.Sprintf("pgbackrest info returned empty or invalid metadata for stanza %s", stanza),
+		}
+	}
+
+	var matchedStanza *pgbackrest.StanzaInfo
+	for i := range stanzaInfoList {
+		if stanzaInfoList[i].Name == stanza {
+			matchedStanza = &stanzaInfoList[i]
+			break
+		}
+	}
+
+	if matchedStanza == nil {
+		return nil, &domain.OpError{
+			Code:    domain.ErrCodeTargetClusterMismatch,
+			Message: fmt.Sprintf("exact stanza %q not found in pgbackrest repository metadata", stanza),
+		}
+	}
+
+	if matchedStanza.Status.Code != 0 {
+		return nil, &domain.OpError{
+			Code:    "stanza_status_unhealthy",
+			Message: fmt.Sprintf("pgbackrest stanza %s status is unhealthy: %s (code %d)", stanza, matchedStanza.Status.Message, matchedStanza.Status.Code),
+		}
+	}
+
+	var matchedBackup *pgbackrest.BackupInfo
+	for i := range matchedStanza.Backup {
+		if matchedStanza.Backup[i].Label == selectedBackup {
+			matchedBackup = &matchedStanza.Backup[i]
+			break
+		}
+	}
+	if matchedBackup == nil {
+		return nil, &domain.OpError{
+			Code:    "backup_not_found",
+			Message: fmt.Sprintf("backup %s not found in pgbackrest stanza %s metadata", selectedBackup, stanza),
+		}
+	}
+
+	if matchedBackup.Database.ID <= 0 {
+		return nil, &domain.OpError{
+			Code:    domain.ErrCodeTargetClusterMismatch,
+			Message: fmt.Sprintf("backup %s metadata is missing database generation reference (database.id <= 0)", selectedBackup),
+		}
+	}
+
+	var referencedDB *pgbackrest.DBInfo
+	for i := range matchedStanza.DB {
+		if matchedStanza.DB[i].ID == matchedBackup.Database.ID {
+			referencedDB = &matchedStanza.DB[i]
+			break
+		}
+	}
+	if referencedDB == nil {
+		return nil, &domain.OpError{
+			Code:    domain.ErrCodeTargetClusterMismatch,
+			Message: fmt.Sprintf("backup %s references database generation %d which is not found in stanza %s", selectedBackup, matchedBackup.Database.ID, stanza),
+		}
+	}
+
+	if referencedDB.SystemID.String() != expectedSystemID {
+		return nil, &domain.OpError{
+			Code:    domain.ErrCodeTargetClusterMismatch,
+			Message: fmt.Sprintf("backup %s belongs to database generation %d (system_identifier %s) which does not match active cluster %s", selectedBackup, referencedDB.ID, referencedDB.SystemID.String(), expectedSystemID),
+		}
+	}
+
+	if checkZeroTablespaces && len(matchedBackup.Tablespace) > 0 {
+		var tsNames []string
+		for _, ts := range matchedBackup.Tablespace {
+			tsNames = append(tsNames, fmt.Sprintf("%s (%s)", ts.Name, ts.Destination))
+		}
+		errCode := tablespaceErrCode
+		if errCode == "" {
+			errCode = "restore_tablespaces_unsupported"
+		}
+		return nil, &domain.OpError{
+			Code:    errCode,
+			Message: fmt.Sprintf("backup %s contains user tablespace(s) %s; user tablespaces are unsupported in v0.1 to guarantee zero mutation of original tablespace locations", selectedBackup, strings.Join(tsNames, ", ")),
+		}
+	}
+
+	return matchedBackup, nil
+}
+
+// WriteVerificationConfigs writes dedicated, strictly isolated configuration files for a test/verification cluster.
+func WriteVerificationConfigs(targetDir string, port int, runner exec.CommandRunner) (confPath, hbaPath, identPath, logPath string, err error) {
+	verifyConfPath := filepath.Join(targetDir, "pgsafe-verification.conf")
+	verifyHbaPath := filepath.Join(targetDir, "pgsafe-verification-hba.conf")
+	verifyIdentPath := filepath.Join(targetDir, "pgsafe-verification-ident.conf")
+	logPath = filepath.Join(targetDir, "postgresql.log")
+
+	verifyConfContent := fmt.Sprintf(
+		"# Dedicated pgsafe verification configuration\n"+
+			"listen_addresses = ''\n"+
+			"archive_mode = off\n"+
+			"port = %d\n"+
+			"unix_socket_directories = '%s'\n"+
+			"data_directory = '%s'\n"+
+			"hba_file = '%s'\n"+
+			"ident_file = '%s'\n",
+		port,
+		targetDir,
+		targetDir,
+		verifyHbaPath,
+		verifyIdentPath,
+	)
+
+	if err := os.WriteFile(verifyConfPath, []byte(verifyConfContent), 0600); err != nil {
+		return "", "", "", "", fmt.Errorf("failed to write verification config: %w", err)
+	}
+	if err := os.WriteFile(verifyHbaPath, []byte("local all all trust\nhost all all 127.0.0.1/32 trust\n"), 0600); err != nil {
+		return "", "", "", "", fmt.Errorf("failed to write verification hba: %w", err)
+	}
+	if err := os.WriteFile(verifyIdentPath, []byte(""), 0600); err != nil {
+		return "", "", "", "", fmt.Errorf("failed to write verification ident: %w", err)
+	}
+
+	if os.Geteuid() == 0 && runner != nil {
+		res, runErr := runner.Run(context.Background(), "chown", "postgres:postgres", verifyConfPath, verifyHbaPath, verifyIdentPath)
+		if runErr != nil || res.ExitCode != 0 {
+			return "", "", "", "", fmt.Errorf("failed to chown verification configs to postgres (code %d): %w", res.ExitCode, runErr)
+		}
+	}
+
+	return verifyConfPath, verifyHbaPath, verifyIdentPath, logPath, nil
 }

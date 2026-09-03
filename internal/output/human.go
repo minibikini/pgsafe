@@ -39,31 +39,52 @@ func RenderStatus(w io.Writer, report domain.Report) error {
 			walStatus = "enabled"
 		}
 	}
-	if _, err := fmt.Fprintf(w, "%-18s %s\n", "WAL archive", walStatus); err != nil {
+	if _, err := fmt.Fprintf(w, "%-26s %s\n", "WAL archive", walStatus); err != nil {
 		return err
+	}
+
+	if facts.WAL.LastArchivedAt != nil {
+		if _, err := fmt.Fprintf(w, "%-26s %s\n", "Last archived WAL activity", facts.WAL.LastArchivedAt.UTC().Format("2006-01-02 15:04:05 MST")); err != nil {
+			return err
+		}
 	}
 
 	// Latest backup
 	backupStatus := "none"
 	if len(facts.PgBackRest.Backups) > 0 {
-		latest := facts.PgBackRest.Backups[len(facts.PgBackRest.Backups)-1]
-		for _, b := range facts.PgBackRest.Backups {
-			if b.StoppedAt.After(latest.StoppedAt) {
-				latest = b
-			}
+		latest := domain.FindLatestBackup(facts.PgBackRest.Backups)
+		if latest != nil {
+			backupStatus = fmt.Sprintf("%s (%s)", latest.Label, latest.Type)
 		}
-		backupStatus = fmt.Sprintf("%s (%s)", latest.Label, latest.Type)
 	}
-	if _, err := fmt.Fprintf(w, "%-18s %s\n", "Latest backup", backupStatus); err != nil {
+	if _, err := fmt.Fprintf(w, "%-26s %s\n", "Latest backup", backupStatus); err != nil {
 		return err
 	}
 
-	// Recovery drill
+	// Recovery drill evidence (only display as verified if accepted by health evaluator)
 	drillStatus := "never"
-	if facts.Recovery.LastDrill != nil {
-		drillStatus = facts.Recovery.LastDrill.FinishedAt.Format("2006-01-02 15:04:05 MST")
+	verifiedLabel := "none"
+	if facts.Recovery.InspectionError == "" && facts.Recovery.LastDrill != nil && facts.Recovery.LastDrill.Status == "success" {
+		ld := facts.Recovery.LastDrill
+		isBound := ld.SystemIdentifier != "" && (facts.Postgres.SystemIdentifier == "" || ld.SystemIdentifier == facts.Postgres.SystemIdentifier)
+		backupExists := false
+		if ld.BackupLabel != "" {
+			for _, b := range facts.PgBackRest.Backups {
+				if b.Label == ld.BackupLabel {
+					backupExists = true
+					break
+				}
+			}
+		}
+		if isBound && backupExists {
+			drillStatus = ld.FinishedAt.UTC().Format("2006-01-02 15:04:05 MST")
+			verifiedLabel = ld.BackupLabel
+		}
 	}
-	if _, err := fmt.Fprintf(w, "%-18s %s\n", "Recovery drill", drillStatus); err != nil {
+	if _, err := fmt.Fprintf(w, "%-26s %s\n", "Last verified recovery", drillStatus); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "%-26s %s\n", "Verified backup label", verifiedLabel); err != nil {
 		return err
 	}
 

@@ -549,3 +549,12 @@ func TestExecutor_PostApplyVerification_Shadowed_FailsWithPartialStatus(t *testi
 	}
 }
 
+func TestApplyReport_SchemaVersionIsOne(t *testing.T) {
+	// Explicit contract test: PlanDocument is SchemaVersion 2, but ApplyReport is intentionally SchemaVersion 1.
+	rep := executor.NewApplyReport("test-plan", domain.ClusterIdentifier{})
+	if rep.SchemaVersion != 1 {
+		t.Fatalf("expected ApplyReport.SchemaVersion == 1, got %d", rep.SchemaVersion)
+	}
+}
+
+

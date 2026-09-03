@@ -36,6 +36,11 @@ cleanup() {
     sudo systemctl stop pgsafe-backup-full.timer pgsafe-backup-diff.timer pgsafe-backup-full.service pgsafe-backup-diff.service 2>/dev/null || true
     sudo rm -f /etc/systemd/system/pgsafe-backup-* /etc/postgresql/16/main/conf.d/99-pgsafe.conf /etc/pgbackrest/conf.d/pgsafe*
     sudo rm -rf /var/lib/pgsafe
+    sudo -u postgres psql -d postgres -c "DROP TABLE IF EXISTS test_ts_table;" >/dev/null 2>&1 || true
+    sudo -u postgres psql -c "DROP TABLESPACE IF EXISTS test_ts;" >/dev/null 2>&1 || true
+    sudo rm -rf /var/lib/postgresql/ts_prod /var/lib/postgresql/restored_* /var/lib/postgresql/preexisting_target /var/lib/postgresql/foreign_cluster /var/lib/postgresql/symlink_to_live
+    sudo rm -f /var/lib/postgresql/16/main/pg_tblspc/* 2>/dev/null || true
+    sudo rm -f /tmp/posix_plan.json /tmp/p9_plan.json /tmp/p9_crash_plan.json /tmp/stale_target_plan.json /tmp/valid_drill.json
     sudo systemctl daemon-reload
 }
 trap cleanup EXIT
@@ -53,6 +58,11 @@ echo "[Phase 1] Testing unconfigured state & peer-auth inspection as root..."
 sudo systemctl stop pgsafe-backup-full.timer pgsafe-backup-diff.timer pgsafe-backup-full.service pgsafe-backup-diff.service 2>/dev/null || true
 sudo rm -f /etc/systemd/system/pgsafe-backup-* /etc/pgbackrest.conf /etc/postgresql/16/main/conf.d/archive.conf /etc/postgresql/16/main/conf.d/99-pgsafe.conf /etc/pgbackrest/conf.d/pgsafe.conf /etc/pgbackrest/conf.d/pgsafe-secrets.conf
 sudo rm -rf /var/lib/pgbackrest /var/lib/pgsafe
+sudo -u postgres psql -d postgres -c "DROP TABLE IF EXISTS test_ts_table;" >/dev/null 2>&1 || true
+sudo -u postgres psql -c "DROP TABLESPACE IF EXISTS test_ts;" >/dev/null 2>&1 || true
+sudo rm -rf /var/lib/postgresql/ts_prod /var/lib/postgresql/restored_* /var/lib/postgresql/preexisting_target /var/lib/postgresql/foreign_cluster /var/lib/postgresql/symlink_to_live
+sudo rm -f /var/lib/postgresql/16/main/pg_tblspc/* 2>/dev/null || true
+sudo rm -f /tmp/posix_plan.json /tmp/p9_plan.json /tmp/p9_crash_plan.json /tmp/stale_target_plan.json /tmp/valid_drill.json
 sudo systemctl daemon-reload
 sudo systemctl restart postgresql
 
@@ -766,6 +776,19 @@ fi
 
 echo "✓ Phase 8.1 passed: recovery drill succeeded (verified_sysid=$p8_drill_sysid, rto=${p8_drill_rto}s, recovery=safe)."
 
+# 8.1b Verify exact root:root ownership and strict permissions on persisted evidence
+p8_dir_stat=$(stat -c "%u:%g %a" /var/lib/pgsafe)
+if [[ "$p8_dir_stat" != "0:0 755" ]]; then
+    echo "FAILED [Phase 8.1b]: expected /var/lib/pgsafe metadata '0:0 755', got '$p8_dir_stat'"
+    exit 1
+fi
+p8_file_stat=$(stat -c "%u:%g %a" /var/lib/pgsafe/drill.json)
+if [[ "$p8_file_stat" != "0:0 644" ]]; then
+    echo "FAILED [Phase 8.1b]: expected /var/lib/pgsafe/drill.json metadata '0:0 644', got '$p8_file_stat'"
+    exit 1
+fi
+echo "✓ Phase 8.1b passed: /var/lib/pgsafe (0:0 755) and drill.json (0:0 644) exact root ownership verified."
+
 # 8.2 Verify doctor now returns exit 0 (SAFE) and passes drill_exists check
 set +e
 p8_doc_json=$(sudo "$PGSAFE_BIN" doctor --json)
@@ -790,6 +813,23 @@ if [[ "$p8_drill_check_status" != "pass" ]]; then
 fi
 
 echo "✓ Phase 8.2 passed: pgsafe doctor confirmed status=SAFE (exit 0) with verified recovery drill."
+
+# 8.2b Verify non-root user (postgres) can inspect 0644 evidence without root
+set +e
+p8_nonroot_json=$(sudo -u postgres "$PGSAFE_BIN" status --json)
+p8_nonroot_exit=$?
+set -e
+
+if [[ $p8_nonroot_exit -ne 0 ]]; then
+    echo "FAILED [Phase 8.2b]: expected non-root status exit 0 (SAFE), got $p8_nonroot_exit: $p8_nonroot_json"
+    exit 1
+fi
+p8_nr_status=$(json_val "$p8_nonroot_json" '.status')
+if [[ "$p8_nr_status" != "safe" ]]; then
+    echo "FAILED [Phase 8.2b]: expected non-root status 'safe', got '$p8_nr_status'"
+    exit 1
+fi
+echo "✓ Phase 8.2b passed: unprivileged user (postgres) verified reading 0644 evidence returning SAFE."
 
 # -------------------------------------------------------------
 # Phase 9: Clean-host package absent workflow (Pass 3.2i)
@@ -961,7 +1001,8 @@ echo "[Phase 10] Testing pgsafe restore into separate target directory..."
 echo "================================================================="
 
 # 1. Create a user tablespace on the live production cluster
-sudo rm -rf /var/lib/postgresql/ts_prod
+sudo rm -rf /var/lib/postgresql/ts_prod /var/lib/postgresql/restored_*
+sudo rm -f /var/lib/postgresql/16/main/pg_tblspc/* 2>/dev/null || true
 sudo mkdir -p /var/lib/postgresql/ts_prod
 sudo chown postgres:postgres /var/lib/postgresql/ts_prod
 sudo chmod 0700 /var/lib/postgresql/ts_prod
@@ -973,7 +1014,41 @@ sudo -u postgres psql -c "CREATE TABLE test_ts_table (id int) TABLESPACE test_ts
 sudo -u postgres psql -c "INSERT INTO test_ts_table VALUES (42);" > /dev/null
 
 # 2. Take a fresh backup containing the user tablespace
-sudo -u postgres "$PGSAFE_BIN" backup --json > /dev/null
+set +e
+p10_backup_out=$(sudo -u postgres "$PGSAFE_BIN" backup --json)
+p10_backup_exit=$?
+set -e
+
+if [[ $p10_backup_exit -ne 0 && $p10_backup_exit -ne 1 ]]; then
+    echo "FAILED [Phase 10]: unexpected backup exit code $p10_backup_exit: $p10_backup_out"
+    exit 1
+fi
+p10_b_status=$(json_val "$p10_backup_out" '.status')
+if [[ "$p10_b_status" != "success" ]]; then
+    echo "FAILED [Phase 10]: expected backup status 'success', got '$p10_b_status': $p10_backup_out"
+    exit 1
+fi
+p10_b_label=$(json_val "$p10_backup_out" '.label')
+if [[ -z "$p10_b_label" ]]; then
+    echo "FAILED [Phase 10]: backup label missing in output: $p10_backup_out"
+    exit 1
+fi
+
+# 2b. P0-4: pgsafe drill MUST ALSO REFUSE before mutation when backup contains tablespaces!
+set +e
+p10_drill_ts_out=$(sudo -u postgres "$PGSAFE_BIN" drill --json)
+p10_drill_ts_exit=$?
+set -e
+
+if [[ $p10_drill_ts_exit -ne 2 ]]; then
+    echo "FAILED [Phase 10]: expected exit 2 on drill with tablespaces, got $p10_drill_ts_exit: $p10_drill_ts_out"
+    exit 1
+fi
+p10_drill_ts_code=$(json_val "$p10_drill_ts_out" '.error.code')
+if [[ "$p10_drill_ts_code" != "drill_tablespaces_unsupported" ]]; then
+    echo "FAILED [Phase 10]: expected error code 'drill_tablespaces_unsupported', got '$p10_drill_ts_code'"
+    exit 1
+fi
 
 # 3. P0: Attempting restore of backup with user tablespaces MUST REFUSE before mutation!
 set +e
@@ -1001,10 +1076,30 @@ sudo -u postgres psql -c "UPDATE test_ts_table SET id = 99;" > /dev/null
 # 5. Clean up tablespace in live DB before creating standard clean backup
 sudo -u postgres psql -c "DROP TABLE test_ts_table;" > /dev/null
 sudo -u postgres psql -c "DROP TABLESPACE test_ts;" > /dev/null
+sudo -u postgres psql -c "CHECKPOINT;" > /dev/null
 sudo rm -rf /var/lib/postgresql/ts_prod
+sudo rm -f /var/lib/postgresql/16/main/pg_tblspc/* 2>/dev/null || true
 
 # 6. Take clean backup without tablespaces
-sudo -u postgres "$PGSAFE_BIN" backup --json > /dev/null
+set +e
+p10_clean_backup_out=$(sudo -u postgres "$PGSAFE_BIN" backup --json)
+p10_clean_backup_exit=$?
+set -e
+
+if [[ $p10_clean_backup_exit -ne 0 && $p10_clean_backup_exit -ne 1 ]]; then
+    echo "FAILED [Phase 10]: unexpected clean backup exit code $p10_clean_backup_exit: $p10_clean_backup_out"
+    exit 1
+fi
+p10_clean_status=$(json_val "$p10_clean_backup_out" '.status')
+if [[ "$p10_clean_status" != "success" ]]; then
+    echo "FAILED [Phase 10]: expected clean backup status 'success', got '$p10_clean_status': $p10_clean_backup_out"
+    exit 1
+fi
+p10_clean_label=$(json_val "$p10_clean_backup_out" '.label')
+if [[ -z "$p10_clean_label" || "$p10_clean_label" == "$p10_b_label" ]]; then
+    echo "FAILED [Phase 10]: clean backup label missing or not distinct from previous backup: $p10_clean_label (prev: $p10_b_label)"
+    exit 1
+fi
 
 # 7. Test safety checks on clean cluster
 # 7.1 Option injection via target path
@@ -1178,7 +1273,9 @@ if ! sudo test -d "$p10_target/base" || ! sudo test -d "$p10_target/global"; the
 fi
 
 # 10. Assert live production PostgreSQL cluster is untouched and running
+set +e
 p10_live_status=$(sudo -u postgres "$PGSAFE_BIN" status --json)
+set -e
 p10_live_running=$(json_val "$p10_live_status" '.facts.postgres.running')
 if [[ "$p10_live_running" != "true" ]]; then
     echo "FAILED [Phase 10]: live production PostgreSQL cluster is not running after restore!"
@@ -1190,5 +1287,146 @@ sudo rm -rf "$p10_target"
 echo "✓ Phase 10 passed: pgsafe restore preflight, tablespaces refusal, option injection guard, promote verification, identity proof, and directory persistence fully proven."
 
 echo "================================================================="
-echo "ALL E2E SCENARIOS (M1 DOCTOR, M2 PLAN, M3 APPLY, M4 BACKUP, M5 DRILL, M6 RESTORE) PASSED!"
+echo "[Phase 11] Testing persistent recovery evidence binding & status loop..."
+echo "================================================================="
+
+# 11.0 Run isolated drill to generate verified persistent recovery evidence
+set +e
+p11_drill_out=$(sudo "$PGSAFE_BIN" drill --json)
+p11_drill_exit=$?
+set -e
+
+if [[ $p11_drill_exit -ne 0 ]]; then
+    echo "FAILED [Phase 11.0]: expected drill exit 0, got $p11_drill_exit: $p11_drill_out"
+    exit 1
+fi
+
+# 11.1 Cross-invocation verification evidence check
+set +e
+p11_status_json=$(sudo "$PGSAFE_BIN" status --json)
+p11_status_exit=$?
+set -e
+
+if [[ $p11_status_exit -ne 0 ]]; then
+    echo "FAILED [Phase 11.1]: expected status exit 0 (SAFE), got $p11_status_exit: $p11_status_json"
+    exit 1
+fi
+
+p11_rec_status=$(json_val "$p11_status_json" '.status')
+p11_drill_sysid=$(json_val "$p11_status_json" '.facts.recovery.last_drill.system_identifier')
+p11_drill_label=$(json_val "$p11_status_json" '.facts.recovery.last_drill.backup_label')
+p11_drill_schema=$(json_val "$p11_status_json" '.facts.recovery.last_drill.schema_version')
+
+if [[ "$p11_rec_status" != "safe" ]]; then
+    echo "FAILED [Phase 11.1]: expected recovery status 'safe', got '$p11_rec_status'"
+    exit 1
+fi
+if [[ "$p11_drill_sysid" != "$p1_sysid" ]]; then
+    echo "FAILED [Phase 11.1]: persisted drill system_identifier mismatch: expected $p1_sysid, got '$p11_drill_sysid'"
+    exit 1
+fi
+if [[ -z "$p11_drill_label" || "$p11_drill_label" == "null" ]]; then
+    echo "FAILED [Phase 11.1]: persisted drill backup_label is empty or null"
+    exit 1
+fi
+if [[ "$p11_drill_schema" -ne 1 ]]; then
+    echo "FAILED [Phase 11.1]: expected schema_version 1, got '$p11_drill_schema'"
+    exit 1
+fi
+
+# Assert human status contains verified evidence
+p11_human_status=$(sudo "$PGSAFE_BIN" status)
+if ! echo "$p11_human_status" | grep -q "RECOVERY: SAFE"; then
+    echo "FAILED [Phase 11.1]: human status does not contain 'RECOVERY: SAFE'"
+    exit 1
+fi
+if ! echo "$p11_human_status" | grep -q "Last verified recovery"; then
+    echo "FAILED [Phase 11.1]: human status does not contain 'Last verified recovery'"
+    exit 1
+fi
+if ! echo "$p11_human_status" | grep -q "Verified backup label"; then
+    echo "FAILED [Phase 11.1]: human status does not contain 'Verified backup label'"
+    exit 1
+fi
+if ! echo "$p11_human_status" | grep -q "$p11_drill_label"; then
+    echo "FAILED [Phase 11.1]: human status does not contain verified backup label '$p11_drill_label'"
+    exit 1
+fi
+
+# 11.2 Negative test: Foreign system_identifier in persistent evidence MUST NEVER BE SAFE
+sudo cp /var/lib/pgsafe/drill.json /tmp/valid_drill.json
+sudo sed -i 's/"system_identifier": *"[^"]*"/"system_identifier": "9999999999999999999"/' /var/lib/pgsafe/drill.json
+
+set +e
+p11_foreign_status=$(sudo "$PGSAFE_BIN" status --json)
+p11_foreign_exit=$?
+set -e
+
+if [[ $p11_foreign_exit -eq 0 ]]; then
+    echo "FAILED [Phase 11.2]: expected non-zero exit on foreign system_identifier, got $p11_foreign_exit: $p11_foreign_status"
+    exit 1
+fi
+
+p11_f_status=$(json_val "$p11_foreign_status" '.status')
+if [[ "$p11_f_status" == "safe" ]]; then
+    echo "FAILED [Phase 11.2]: foreign system_identifier must NEVER result in SAFE! Got: $p11_f_status"
+    exit 1
+fi
+
+p11_foreign_doc=$(sudo "$PGSAFE_BIN" doctor --json 2>/dev/null || true)
+p11_f_id_check=$(json_val "$p11_foreign_doc" '.checks[] | select(.id == "recovery.drill_identity") | .status')
+if [[ "$p11_f_id_check" != "fail" ]]; then
+    echo "FAILED [Phase 11.2]: expected recovery.drill_identity check status 'fail', got '$p11_f_id_check'"
+    exit 1
+fi
+
+# 11.3 Negative test: Corrupted drill state MUST NEVER BE SAFE
+echo "{ corrupt json" | sudo tee /var/lib/pgsafe/drill.json > /dev/null
+
+set +e
+p11_corrupt_status=$(sudo "$PGSAFE_BIN" status --json)
+p11_corrupt_exit=$?
+set -e
+
+if [[ $p11_corrupt_exit -eq 0 ]]; then
+    echo "FAILED [Phase 11.3]: expected non-zero exit on corrupt drill state, got $p11_corrupt_exit"
+    exit 1
+fi
+
+p11_c_status=$(json_val "$p11_corrupt_status" '.status')
+if [[ "$p11_c_status" == "safe" ]]; then
+    echo "FAILED [Phase 11.3]: corrupt drill state must NEVER result in SAFE! Got: $p11_c_status"
+    exit 1
+fi
+
+p11_corrupt_doc=$(sudo "$PGSAFE_BIN" doctor --json 2>/dev/null || true)
+p11_c_ev_check=$(json_val "$p11_corrupt_doc" '.checks[] | select(.id == "recovery.drill_evidence") | .status')
+if [[ "$p11_c_ev_check" != "fail" ]]; then
+    echo "FAILED [Phase 11.3]: expected recovery.drill_evidence check status 'fail', got '$p11_c_ev_check'"
+    exit 1
+fi
+
+# 11.4 Restore valid state and verify return to SAFE
+sudo cp /tmp/valid_drill.json /var/lib/pgsafe/drill.json
+sudo rm -f /tmp/valid_drill.json
+
+set +e
+p11_restored_status=$(sudo "$PGSAFE_BIN" status --json)
+p11_restored_exit=$?
+set -e
+
+if [[ $p11_restored_exit -ne 0 ]]; then
+    echo "FAILED [Phase 11.4]: expected exit 0 after restoring valid state, got $p11_restored_exit: $p11_restored_status"
+    exit 1
+fi
+p11_r_status=$(json_val "$p11_restored_status" '.status')
+if [[ "$p11_r_status" != "safe" ]]; then
+    echo "FAILED [Phase 11.4]: expected status 'safe', got '$p11_r_status'"
+    exit 1
+fi
+
+echo "✓ Phase 11 passed: cross-invocation evidence persistence, exact cluster-binding, negative foreign/corrupt proof, and human output contract verified."
+
+echo "================================================================="
+echo "ALL E2E SCENARIOS (PHASES 1-11) PASSED!"
 echo "================================================================="

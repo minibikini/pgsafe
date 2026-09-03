@@ -328,13 +328,482 @@ func TestEvaluator(t *testing.T) {
 				},
 				Recovery: domain.RecoveryFacts{
 					LastDrill: &domain.DrillFacts{
-						Status:     "success",
-						FinishedAt: fixedNow.Add(-2 * 24 * time.Hour),
-						RTOSeconds: 45,
+						SchemaVersion:    1,
+						Status:           "success",
+						FinishedAt:       fixedNow.Add(-2 * 24 * time.Hour),
+						RTOSeconds:       45,
+						SystemIdentifier: "1111111111",
+						BackupLabel:      "20260830-000000F",
+						ToolVersion:      "0.1.0",
 					},
 				},
 			},
 			expectedStatus: domain.RecoverySafe,
+		},
+		{
+			name: "Foreign system_identifier in drill evidence -> UNSAFE",
+			facts: domain.Facts{
+				Postgres: domain.PostgresFacts{
+					Running:          true,
+					Inspectable:      true,
+					Version:          "18.2",
+					MajorVersion:     18,
+					SystemIdentifier: "1111111111",
+				},
+				WAL: domain.WALFacts{
+					Level:          "replica",
+					ArchiveMode:    "on",
+					ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
+					LastArchivedAt: timePtr(fixedNow.Add(-5 * time.Minute)),
+				},
+				PgBackRest: domain.PgBackRestFacts{
+					Installed:        true,
+					Version:          "2.50",
+					Configured:       true,
+					MatchStatus:      domain.StanzaMatchMatched,
+					Stanza:           "main",
+					SystemIdentifier: "1111111111",
+					RepositoryOK:     boolPtr(true),
+					Backups: []domain.BackupFacts{
+						{
+							Label:     "20260830-000000F",
+							Type:      "full",
+							StartedAt: fixedNow.Add(-4 * time.Hour),
+							StoppedAt: fixedNow.Add(-3 * time.Hour),
+						},
+					},
+				},
+				Recovery: domain.RecoveryFacts{
+					LastDrill: &domain.DrillFacts{
+						SchemaVersion:    1,
+						Status:           "success",
+						FinishedAt:       fixedNow.Add(-2 * 24 * time.Hour),
+						RTOSeconds:       45,
+						SystemIdentifier: "9999999999", // foreign!
+						BackupLabel:      "20260830-000000F",
+						ToolVersion:      "0.1.0",
+					},
+				},
+			},
+			expectedStatus: domain.RecoveryUnsafe,
+			expectedFails:  []string{"recovery.drill_identity"},
+		},
+		{
+			name: "Missing system_identifier in drill evidence -> DEGRADED (never SAFE)",
+			facts: domain.Facts{
+				Postgres: domain.PostgresFacts{
+					Running:          true,
+					Inspectable:      true,
+					Version:          "18.2",
+					MajorVersion:     18,
+					SystemIdentifier: "1111111111",
+				},
+				WAL: domain.WALFacts{
+					Level:          "replica",
+					ArchiveMode:    "on",
+					ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
+					LastArchivedAt: timePtr(fixedNow.Add(-5 * time.Minute)),
+				},
+				PgBackRest: domain.PgBackRestFacts{
+					Installed:        true,
+					Version:          "2.50",
+					Configured:       true,
+					MatchStatus:      domain.StanzaMatchMatched,
+					Stanza:           "main",
+					SystemIdentifier: "1111111111",
+					RepositoryOK:     boolPtr(true),
+					Backups: []domain.BackupFacts{
+						{
+							Label:     "20260830-000000F",
+							Type:      "full",
+							StartedAt: fixedNow.Add(-4 * time.Hour),
+							StoppedAt: fixedNow.Add(-3 * time.Hour),
+						},
+					},
+				},
+				Recovery: domain.RecoveryFacts{
+					LastDrill: &domain.DrillFacts{
+						SchemaVersion:    1,
+						Status:           "success",
+						FinishedAt:       fixedNow.Add(-2 * 24 * time.Hour),
+						RTOSeconds:       45,
+						SystemIdentifier: "", // missing!
+						BackupLabel:      "20260830-000000F",
+						ToolVersion:      "0.1.0",
+					},
+				},
+			},
+			expectedStatus: domain.RecoveryDegraded,
+			expectedWarns:  []string{"recovery.drill_identity"},
+		},
+		{
+			name: "Missing backup_label in drill evidence -> DEGRADED (never SAFE)",
+			facts: domain.Facts{
+				Postgres: domain.PostgresFacts{
+					Running:          true,
+					Inspectable:      true,
+					Version:          "18.2",
+					MajorVersion:     18,
+					SystemIdentifier: "1111111111",
+				},
+				WAL: domain.WALFacts{
+					Level:          "replica",
+					ArchiveMode:    "on",
+					ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
+					LastArchivedAt: timePtr(fixedNow.Add(-5 * time.Minute)),
+				},
+				PgBackRest: domain.PgBackRestFacts{
+					Installed:        true,
+					Version:          "2.50",
+					Configured:       true,
+					MatchStatus:      domain.StanzaMatchMatched,
+					Stanza:           "main",
+					SystemIdentifier: "1111111111",
+					RepositoryOK:     boolPtr(true),
+					Backups: []domain.BackupFacts{
+						{
+							Label:     "20260830-000000F",
+							Type:      "full",
+							StartedAt: fixedNow.Add(-4 * time.Hour),
+							StoppedAt: fixedNow.Add(-3 * time.Hour),
+						},
+					},
+				},
+				Recovery: domain.RecoveryFacts{
+					LastDrill: &domain.DrillFacts{
+						SchemaVersion:    1,
+						Status:           "success",
+						FinishedAt:       fixedNow.Add(-2 * 24 * time.Hour),
+						RTOSeconds:       45,
+						SystemIdentifier: "1111111111",
+						BackupLabel:      "", // missing!
+						ToolVersion:      "0.1.0",
+					},
+				},
+			},
+			expectedStatus: domain.RecoveryDegraded,
+			expectedWarns:  []string{"recovery.drill_backup"},
+		},
+		{
+			name: "Malformed/corrupt drill state (InspectionError) -> UNSAFE",
+			facts: domain.Facts{
+				Postgres: domain.PostgresFacts{
+					Running:          true,
+					Inspectable:      true,
+					Version:          "18.2",
+					MajorVersion:     18,
+					SystemIdentifier: "1111111111",
+				},
+				WAL: domain.WALFacts{
+					Level:          "replica",
+					ArchiveMode:    "on",
+					ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
+					LastArchivedAt: timePtr(fixedNow.Add(-5 * time.Minute)),
+				},
+				PgBackRest: domain.PgBackRestFacts{
+					Installed:        true,
+					Version:          "2.50",
+					Configured:       true,
+					MatchStatus:      domain.StanzaMatchMatched,
+					Stanza:           "main",
+					SystemIdentifier: "1111111111",
+					RepositoryOK:     boolPtr(true),
+					Backups: []domain.BackupFacts{
+						{
+							Label:     "20260830-000000F",
+							Type:      "full",
+							StartedAt: fixedNow.Add(-4 * time.Hour),
+							StoppedAt: fixedNow.Add(-3 * time.Hour),
+						},
+					},
+				},
+				Recovery: domain.RecoveryFacts{
+					InspectionError: "corrupt drill state JSON",
+				},
+			},
+			expectedStatus: domain.RecoveryUnsafe,
+			expectedFails:  []string{"recovery.drill_evidence"},
+		},
+		{
+			name: "Verified backup removed from repository -> DEGRADED (never SAFE)",
+			facts: domain.Facts{
+				Postgres: domain.PostgresFacts{
+					Running:          true,
+					Inspectable:      true,
+					Version:          "18.2",
+					MajorVersion:     18,
+					SystemIdentifier: "1111111111",
+				},
+				WAL: domain.WALFacts{
+					Level:          "replica",
+					ArchiveMode:    "on",
+					ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
+					LastArchivedAt: timePtr(fixedNow.Add(-5 * time.Minute)),
+				},
+				PgBackRest: domain.PgBackRestFacts{
+					Installed:        true,
+					Version:          "2.50",
+					Configured:       true,
+					MatchStatus:      domain.StanzaMatchMatched,
+					Stanza:           "main",
+					SystemIdentifier: "1111111111",
+					RepositoryOK:     boolPtr(true),
+					Backups: []domain.BackupFacts{
+						{
+							Label:     "20260830-999999F", // different backup
+							Type:      "full",
+							StartedAt: fixedNow.Add(-4 * time.Hour),
+							StoppedAt: fixedNow.Add(-3 * time.Hour),
+						},
+					},
+				},
+				Recovery: domain.RecoveryFacts{
+					LastDrill: &domain.DrillFacts{
+						SchemaVersion:    1,
+						Status:           "success",
+						FinishedAt:       fixedNow.Add(-2 * 24 * time.Hour),
+						RTOSeconds:       45,
+						SystemIdentifier: "1111111111",
+						BackupLabel:      "20260830-000000F", // no longer in backups
+						ToolVersion:      "0.1.0",
+					},
+				},
+			},
+			expectedStatus: domain.RecoveryDegraded,
+			expectedWarns:  []string{"recovery.drill_backup"},
+		},
+		{
+			name: "P1-3: Empty repository with drill evidence -> recovery.drill_backup is WARN",
+			facts: domain.Facts{
+				Postgres: domain.PostgresFacts{
+					Running:          true,
+					Inspectable:      true,
+					Version:          "18.2",
+					MajorVersion:     18,
+					SystemIdentifier: "1111111111",
+				},
+				WAL: domain.WALFacts{
+					Level:          "replica",
+					ArchiveMode:    "on",
+					ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
+					LastArchivedAt: timePtr(fixedNow.Add(-5 * time.Minute)),
+				},
+				PgBackRest: domain.PgBackRestFacts{
+					Installed:        true,
+					Configured:       true,
+					Stanza:           "main",
+					SystemIdentifier: "1111111111",
+					MatchStatus:      domain.StanzaMatchMatched,
+					RepositoryOK:     boolPtr(true),
+					Backups:          []domain.BackupFacts{}, // EMPTY!
+				},
+				Recovery: domain.RecoveryFacts{
+					LastDrill: &domain.DrillFacts{
+						SchemaVersion:    1,
+						Status:           "success",
+						FinishedAt:       fixedNow.Add(-2 * 24 * time.Hour),
+						RTOSeconds:       45,
+						SystemIdentifier: "1111111111",
+						BackupLabel:      "20260830-000000F",
+						ToolVersion:      "0.1.0",
+					},
+				},
+			},
+			expectedStatus: domain.RecoveryUnsafe, // pgbackrest.backup_exists fails because 0 backups
+			expectedFails:  []string{"pgbackrest.backup_exists"},
+			expectedWarns:  []string{"recovery.drill_backup"},
+		},
+		{
+			name: "Drill evidence schema_version=0 -> never SAFE",
+			facts: domain.Facts{
+				Postgres: domain.PostgresFacts{
+					Running:          true,
+					Inspectable:      true,
+					Version:          "18.2",
+					MajorVersion:     18,
+					SystemIdentifier: "1111111111",
+				},
+				WAL: domain.WALFacts{
+					Level:          "replica",
+					ArchiveMode:    "on",
+					ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
+					LastArchivedAt: timePtr(fixedNow.Add(-5 * time.Minute)),
+				},
+				PgBackRest: domain.PgBackRestFacts{
+					Installed:        true,
+					Version:          "2.50",
+					Configured:       true,
+					MatchStatus:      domain.StanzaMatchMatched,
+					Stanza:           "main",
+					SystemIdentifier: "1111111111",
+					RepositoryOK:     boolPtr(true),
+					Backups: []domain.BackupFacts{
+						{
+							Label:     "20260830-000000F",
+							Type:      "full",
+							StartedAt: fixedNow.Add(-4 * time.Hour),
+							StoppedAt: fixedNow.Add(-3 * time.Hour),
+						},
+					},
+				},
+				Recovery: domain.RecoveryFacts{
+					LastDrill: &domain.DrillFacts{
+						SchemaVersion:    0, // Invalid!
+						Status:           "success",
+						FinishedAt:       fixedNow.Add(-2 * 24 * time.Hour),
+						RTOSeconds:       45,
+						SystemIdentifier: "1111111111",
+						BackupLabel:      "20260830-000000F",
+						ToolVersion:      "0.1.0",
+					},
+				},
+			},
+			expectedStatus: domain.RecoveryUnsafe,
+			expectedFails:  []string{"recovery.drill_evidence"},
+		},
+		{
+			name: "Drill evidence tool_version empty -> never SAFE",
+			facts: domain.Facts{
+				Postgres: domain.PostgresFacts{
+					Running:          true,
+					Inspectable:      true,
+					Version:          "18.2",
+					MajorVersion:     18,
+					SystemIdentifier: "1111111111",
+				},
+				WAL: domain.WALFacts{
+					Level:          "replica",
+					ArchiveMode:    "on",
+					ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
+					LastArchivedAt: timePtr(fixedNow.Add(-5 * time.Minute)),
+				},
+				PgBackRest: domain.PgBackRestFacts{
+					Installed:        true,
+					Version:          "2.50",
+					Configured:       true,
+					MatchStatus:      domain.StanzaMatchMatched,
+					Stanza:           "main",
+					SystemIdentifier: "1111111111",
+					RepositoryOK:     boolPtr(true),
+					Backups: []domain.BackupFacts{
+						{
+							Label:     "20260830-000000F",
+							Type:      "full",
+							StartedAt: fixedNow.Add(-4 * time.Hour),
+							StoppedAt: fixedNow.Add(-3 * time.Hour),
+						},
+					},
+				},
+				Recovery: domain.RecoveryFacts{
+					LastDrill: &domain.DrillFacts{
+						SchemaVersion:    1,
+						Status:           "success",
+						FinishedAt:       fixedNow.Add(-2 * 24 * time.Hour),
+						RTOSeconds:       45,
+						SystemIdentifier: "1111111111",
+						BackupLabel:      "20260830-000000F",
+						ToolVersion:      "", // Empty!
+					},
+				},
+			},
+			expectedStatus: domain.RecoveryUnsafe,
+			expectedFails:  []string{"recovery.drill_evidence"},
+		},
+		{
+			name: "Drill evidence RTO=0 -> never SAFE",
+			facts: domain.Facts{
+				Postgres: domain.PostgresFacts{
+					Running:          true,
+					Inspectable:      true,
+					Version:          "18.2",
+					MajorVersion:     18,
+					SystemIdentifier: "1111111111",
+				},
+				WAL: domain.WALFacts{
+					Level:          "replica",
+					ArchiveMode:    "on",
+					ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
+					LastArchivedAt: timePtr(fixedNow.Add(-5 * time.Minute)),
+				},
+				PgBackRest: domain.PgBackRestFacts{
+					Installed:        true,
+					Version:          "2.50",
+					Configured:       true,
+					MatchStatus:      domain.StanzaMatchMatched,
+					Stanza:           "main",
+					SystemIdentifier: "1111111111",
+					RepositoryOK:     boolPtr(true),
+					Backups: []domain.BackupFacts{
+						{
+							Label:     "20260830-000000F",
+							Type:      "full",
+							StartedAt: fixedNow.Add(-4 * time.Hour),
+							StoppedAt: fixedNow.Add(-3 * time.Hour),
+						},
+					},
+				},
+				Recovery: domain.RecoveryFacts{
+					LastDrill: &domain.DrillFacts{
+						SchemaVersion:    1,
+						Status:           "success",
+						FinishedAt:       fixedNow.Add(-2 * 24 * time.Hour),
+						RTOSeconds:       0, // Zero!
+						SystemIdentifier: "1111111111",
+						BackupLabel:      "20260830-000000F",
+						ToolVersion:      "0.1.0",
+					},
+				},
+			},
+			expectedStatus: domain.RecoveryUnsafe,
+			expectedFails:  []string{"recovery.drill_evidence"},
+		},
+		{
+			name: "Drill evidence future finished_at -> never SAFE",
+			facts: domain.Facts{
+				Postgres: domain.PostgresFacts{
+					Running:          true,
+					Inspectable:      true,
+					Version:          "18.2",
+					MajorVersion:     18,
+					SystemIdentifier: "1111111111",
+				},
+				WAL: domain.WALFacts{
+					Level:          "replica",
+					ArchiveMode:    "on",
+					ArchiveCommand: "pgbackrest --stanza=main archive-push %p",
+					LastArchivedAt: timePtr(fixedNow.Add(-5 * time.Minute)),
+				},
+				PgBackRest: domain.PgBackRestFacts{
+					Installed:        true,
+					Version:          "2.50",
+					Configured:       true,
+					MatchStatus:      domain.StanzaMatchMatched,
+					Stanza:           "main",
+					SystemIdentifier: "1111111111",
+					RepositoryOK:     boolPtr(true),
+					Backups: []domain.BackupFacts{
+						{
+							Label:     "20260830-000000F",
+							Type:      "full",
+							StartedAt: fixedNow.Add(-4 * time.Hour),
+							StoppedAt: fixedNow.Add(-3 * time.Hour),
+						},
+					},
+				},
+				Recovery: domain.RecoveryFacts{
+					LastDrill: &domain.DrillFacts{
+						SchemaVersion:    1,
+						Status:           "success",
+						FinishedAt:       fixedNow.Add(1 * time.Hour), // Future!
+						RTOSeconds:       10,
+						SystemIdentifier: "1111111111",
+						BackupLabel:      "20260830-000000F",
+						ToolVersion:      "0.1.0",
+					},
+				},
+			},
+			expectedStatus: domain.RecoveryUnsafe,
+			expectedFails:  []string{"recovery.drill_evidence"},
 		},
 	}
 

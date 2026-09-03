@@ -11,7 +11,7 @@ import (
 func TestRestoreCmd_MissingTarget_JSON(t *testing.T) {
 	// Reset flags
 	restoreTarget = ""
-	restoreJSON = true
+	jsonOutput = true
 	restoreBackup = ""
 	restoreStanza = ""
 	restorePort = 0

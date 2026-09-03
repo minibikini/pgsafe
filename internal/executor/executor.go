@@ -85,16 +85,7 @@ func getEffectiveSystemdSearchDirs() []string {
 
 func (e *Executor) Execute(ctx context.Context, doc domain.PlanDocument, opts ExecuteOptions) (ApplyReport, error) {
 	planID := CalculatePlanID(doc)
-	report := ApplyReport{
-		SchemaVersion:       1,
-		PlanID:              planID,
-		AppliedAt:           time.Now().UTC(),
-		Status:              ApplyStatusConverged,
-		MutationStarted:     false,
-		TargetCluster:       doc.TargetCluster,
-		ConfigurationStatus: "diverged",
-		RecoveryStatus:      domain.RecoveryUnsafe,
-	}
+	report := NewApplyReport(planID, doc.TargetCluster)
 
 	if e == nil || e.Runner == nil || e.Discoverer == nil {
 		report.Status = ApplyStatusBlocked

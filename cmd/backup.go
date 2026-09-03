@@ -9,7 +9,6 @@ import (
 )
 
 var (
-	backupJSON   bool
 	backupType   string
 	backupStanza string
 )
@@ -28,7 +27,7 @@ var backupCmd = &cobra.Command{
 
 		report, err := manager.CreateBackup(cmd.Context(), opts)
 
-		if backupJSON {
+		if jsonOutput {
 			_ = output.RenderBackupJSON(cmd.OutOrStdout(), report)
 		} else {
 			_ = output.RenderBackup(cmd.OutOrStdout(), report)
@@ -46,13 +45,15 @@ var backupCmd = &cobra.Command{
 		if report.RecoveryStatus == domain.RecoveryDegraded {
 			return ExitCodeError{Code: 1}
 		}
+		if report.RecoveryStatus == domain.RecoveryUnsafe {
+			return ExitCodeError{Code: 2}
+		}
 
 		return nil
 	},
 }
 
 func init() {
-	backupCmd.Flags().BoolVar(&backupJSON, "json", false, "Output backup report in structured JSON format")
 	backupCmd.Flags().StringVarP(&backupType, "type", "t", "", "Backup type ('full', 'diff', 'incr')")
 	backupCmd.Flags().StringVarP(&backupStanza, "stanza", "s", "", "pgBackRest stanza name")
 
