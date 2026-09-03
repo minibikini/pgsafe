@@ -37,8 +37,8 @@
 ## Installation & Building
 
 ### Prerequisites
-- Debian 12+ or Ubuntu 22.04+ with systemd and PostgreSQL 15–18
-- Go 1.27+ (or run `mise install`)
+- Debian 12+ or Ubuntu 22.04+ with systemd and active PostgreSQL 15–18 (installed via distro packages or the official PGDG apt repository). Note: `pgbackrest` does not need to be manually pre-installed; `pgsafe plan` detects if it is absent and includes package installation in the plan, which `pgsafe apply` then executes.
+- Go 1.27+ (or run `mise install`) to build from source
 - **Privilege Requirements**: The standard production workflow should be run with `sudo`. Local PostgreSQL connections default to `peer` authentication on Debian/Ubuntu, and `apply` requires root privileges to write configuration files under `/etc`, manage systemd units, and restart services. (The `postgres` user is sufficient for some read-only cluster inspection, but not for `apply` or systemd operations.)
 
 ### Compiling
@@ -50,6 +50,15 @@ mise run build
 # Cross-compile for Linux servers (arm64 / amd64)
 mise run build:linux-arm64
 mise run build:linux
+```
+
+### Installation
+```bash
+# Copy binary into system PATH for sudo access
+sudo install -m 0755 bin/pgsafe /usr/local/bin/pgsafe
+# Or on Linux target when cross-compiled (amd64 / arm64):
+# sudo install -m 0755 bin/pgsafe-linux-amd64 /usr/local/bin/pgsafe
+# sudo install -m 0755 bin/pgsafe-linux-arm64 /usr/local/bin/pgsafe
 ```
 
 ---
