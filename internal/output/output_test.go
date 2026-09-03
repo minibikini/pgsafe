@@ -9,6 +9,7 @@ import (
 
 	"github.com/minibikini/pgsafe/internal/domain"
 	"github.com/minibikini/pgsafe/internal/output"
+	"github.com/minibikini/pgsafe/internal/restore"
 )
 
 func TestRenderJSON(t *testing.T) {
@@ -123,5 +124,85 @@ func TestRenderDoctor_Human(t *testing.T) {
 	}
 	if !strings.Contains(out, "1 critical recovery problem found.") {
 		t.Errorf("expected failure summary count")
+	}
+}
+
+func TestRenderRestore_Success(t *testing.T) {
+	report := restore.RestoreReport{
+		SchemaVersion:            1,
+		ToolVersion:              "0.1.0",
+		Status:                   "success",
+		Stanza:                   "main",
+		BackupLabel:              "20260903-160000F",
+		TargetPath:               "/var/lib/postgresql/restored",
+		VerifiedSystemIdentifier: "7679569746324439633",
+		DatabaseCount:            3,
+		DurationSeconds:          5,
+	}
+
+	var buf bytes.Buffer
+	if err := output.RenderRestore(&buf, report); err != nil {
+		t.Fatalf("RenderRestore failed: %v", err)
+	}
+	out := buf.String()
+
+	if !strings.Contains(out, "✓ PostgreSQL Cluster Restored and Verified") {
+		t.Errorf("expected success banner, got: %s", out)
+	}
+	if !strings.Contains(out, "20260903-160000F") {
+		t.Errorf("expected backup label, got: %s", out)
+	}
+	if !strings.Contains(out, "/var/lib/postgresql/restored") {
+		t.Errorf("expected target path, got: %s", out)
+	}
+}
+
+func TestRenderRestore_Failed(t *testing.T) {
+	report := restore.RestoreReport{
+		SchemaVersion: 1,
+		ToolVersion:   "0.1.0",
+		Status:        "failed",
+		Stanza:        "main",
+		Error: &domain.OpError{
+			Code:    "target_directory_not_empty",
+			Message: "target directory exists and contains files",
+		},
+	}
+
+	var buf bytes.Buffer
+	if err := output.RenderRestore(&buf, report); err != nil {
+		t.Fatalf("RenderRestore failed: %v", err)
+	}
+	out := buf.String()
+
+	if !strings.Contains(out, "✗ Restore failed [target_directory_not_empty]") {
+		t.Errorf("expected failed banner, got: %s", out)
+	}
+}
+
+func TestRenderRestoreJSON(t *testing.T) {
+	report := restore.RestoreReport{
+		SchemaVersion:            1,
+		ToolVersion:              "0.1.0",
+		Status:                   "success",
+		Stanza:                   "main",
+		BackupLabel:              "20260903-160000F",
+		TargetPath:               "/var/lib/postgresql/restored",
+		VerifiedSystemIdentifier: "7679569746324439633",
+		DatabaseCount:            3,
+		DurationSeconds:          5,
+	}
+
+	var buf bytes.Buffer
+	if err := output.RenderRestoreJSON(&buf, report); err != nil {
+		t.Fatalf("RenderRestoreJSON failed: %v", err)
+	}
+
+	var decoded restore.RestoreReport
+	if err := json.Unmarshal(buf.Bytes(), &decoded); err != nil {
+		t.Fatalf("failed to decode JSON: %v", err)
+	}
+	if decoded.Status != "success" || decoded.BackupLabel != "20260903-160000F" {
+		t.Errorf("decoded JSON mismatch: %+v", decoded)
 	}
 }

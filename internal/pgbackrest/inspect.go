@@ -33,11 +33,24 @@ type DBInfo struct {
 }
 
 type BackupInfo struct {
-	Label     string          `json:"label"`
-	Type      string          `json:"type"`
-	Timestamp BackupTimestamp `json:"timestamp"`
-	LSN       *BackupLSN      `json:"lsn,omitempty"`
-	Info      *BackupDataInfo `json:"info,omitempty"`
+	Label      string             `json:"label"`
+	Type       string             `json:"type"`
+	Timestamp  BackupTimestamp    `json:"timestamp"`
+	LSN        *BackupLSN         `json:"lsn,omitempty"`
+	Info       *BackupDataInfo    `json:"info,omitempty"`
+	Tablespace []TablespaceInfo   `json:"tablespace,omitempty"`
+	Database   BackupDatabaseInfo `json:"database"`
+}
+
+type BackupDatabaseInfo struct {
+	ID      int `json:"id"`
+	RepoKey int `json:"repo-key,omitempty"`
+}
+
+type TablespaceInfo struct {
+	Name        string `json:"name"`
+	Destination string `json:"destination"`
+	OID         int    `json:"oid,omitempty"`
 }
 
 type BackupLSN struct {

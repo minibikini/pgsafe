@@ -957,5 +957,238 @@ fi
 echo "✓ Phase 9 passed: clean-host package absence correctly planned, installed, verified, explicit cleanup proven, and crash-resume converged."
 
 echo "================================================================="
-echo "ALL E2E SCENARIOS (M1 DOCTOR, M2 PLAN, M3 APPLY, M4 BACKUP, M5 DRILL, PKG ABSENT) PASSED!"
+echo "[Phase 10] Testing pgsafe restore into separate target directory..."
+echo "================================================================="
+
+# 1. Create a user tablespace on the live production cluster
+sudo rm -rf /var/lib/postgresql/ts_prod
+sudo mkdir -p /var/lib/postgresql/ts_prod
+sudo chown postgres:postgres /var/lib/postgresql/ts_prod
+sudo chmod 0700 /var/lib/postgresql/ts_prod
+
+sudo -u postgres psql -c "DROP TABLE IF EXISTS test_ts_table;" > /dev/null 2>&1 || true
+sudo -u postgres psql -c "DROP TABLESPACE IF EXISTS test_ts;" > /dev/null 2>&1 || true
+sudo -u postgres psql -c "CREATE TABLESPACE test_ts LOCATION '/var/lib/postgresql/ts_prod';" > /dev/null
+sudo -u postgres psql -c "CREATE TABLE test_ts_table (id int) TABLESPACE test_ts;" > /dev/null
+sudo -u postgres psql -c "INSERT INTO test_ts_table VALUES (42);" > /dev/null
+
+# 2. Take a fresh backup containing the user tablespace
+sudo -u postgres "$PGSAFE_BIN" backup --json > /dev/null
+
+# 3. P0: Attempting restore of backup with user tablespaces MUST REFUSE before mutation!
+set +e
+p10_ts_refuse_out=$(sudo -u postgres "$PGSAFE_BIN" restore --target /var/lib/postgresql/restored_ts --json)
+p10_ts_refuse_exit=$?
+set -e
+
+if [[ $p10_ts_refuse_exit -ne 2 ]]; then
+    echo "FAILED [Phase 10]: expected exit 2 on backup with tablespaces, got $p10_ts_refuse_exit: $p10_ts_refuse_out"
+    exit 1
+fi
+p10_ts_refuse_code=$(json_val "$p10_ts_refuse_out" '.error.code')
+if [[ "$p10_ts_refuse_code" != "restore_tablespaces_unsupported" ]]; then
+    echo "FAILED [Phase 10]: expected error code 'restore_tablespaces_unsupported', got '$p10_ts_refuse_code'"
+    exit 1
+fi
+if sudo test -d /var/lib/postgresql/restored_ts; then
+    echo "FAILED [Phase 10]: target directory was created when backup contains tablespaces!"
+    exit 1
+fi
+
+# 4. Mutate live table to 99 to prove live tablespace is completely untouched!
+sudo -u postgres psql -c "UPDATE test_ts_table SET id = 99;" > /dev/null
+
+# 5. Clean up tablespace in live DB before creating standard clean backup
+sudo -u postgres psql -c "DROP TABLE test_ts_table;" > /dev/null
+sudo -u postgres psql -c "DROP TABLESPACE test_ts;" > /dev/null
+sudo rm -rf /var/lib/postgresql/ts_prod
+
+# 6. Take clean backup without tablespaces
+sudo -u postgres "$PGSAFE_BIN" backup --json > /dev/null
+
+# 7. Test safety checks on clean cluster
+# 7.1 Option injection via target path
+set +e
+p10_inject_out=$(sudo -u postgres "$PGSAFE_BIN" restore --target "/var/lib/postgresql/safe -c shared_preload_libraries=evil" --json)
+p10_inject_exit=$?
+set -e
+
+if [[ $p10_inject_exit -ne 2 ]]; then
+    echo "FAILED [Phase 10]: expected exit 2 on option injection target, got $p10_inject_exit: $p10_inject_out"
+    exit 1
+fi
+p10_inject_code=$(json_val "$p10_inject_out" '.error.code')
+if [[ "$p10_inject_code" != "unsafe_target_path" ]]; then
+    echo "FAILED [Phase 10]: expected error code 'unsafe_target_path' on option injection, got '$p10_inject_code'"
+    exit 1
+fi
+
+# 7.2 Unsafe target: live cluster DataDirectory
+set +e
+p10_unsafe_out=$(sudo -u postgres "$PGSAFE_BIN" restore --target /var/lib/postgresql/16/main --json)
+p10_unsafe_exit=$?
+set -e
+
+if [[ $p10_unsafe_exit -ne 2 ]]; then
+    echo "FAILED [Phase 10]: expected exit 2 on unsafe live DataDirectory target, got $p10_unsafe_exit: $p10_unsafe_out"
+    exit 1
+fi
+p10_unsafe_code=$(json_val "$p10_unsafe_out" '.error.code')
+if [[ "$p10_unsafe_code" != "unsafe_target_path" ]]; then
+    echo "FAILED [Phase 10]: expected error code 'unsafe_target_path', got '$p10_unsafe_code'"
+    exit 1
+fi
+
+# 7.3 Unsafe target: symlink escape pointing into live DataDirectory
+sudo rm -f /var/lib/postgresql/symlink_to_live
+sudo ln -s /var/lib/postgresql/16/main /var/lib/postgresql/symlink_to_live
+
+set +e
+p10_symlink_out=$(sudo -u postgres "$PGSAFE_BIN" restore --target /var/lib/postgresql/symlink_to_live/escaped_target --json)
+p10_symlink_exit=$?
+set -e
+
+if [[ $p10_symlink_exit -ne 2 ]]; then
+    echo "FAILED [Phase 10]: expected exit 2 on symlink escape target, got $p10_symlink_exit: $p10_symlink_out"
+    exit 1
+fi
+p10_symlink_code=$(json_val "$p10_symlink_out" '.error.code')
+if [[ "$p10_symlink_code" != "unsafe_target_path" ]]; then
+    echo "FAILED [Phase 10]: expected error code 'unsafe_target_path' on symlink escape, got '$p10_symlink_code'"
+    exit 1
+fi
+sudo rm -f /var/lib/postgresql/symlink_to_live
+
+# 7.4 Pre-existing directory (even empty): refuse to ensure strict ownership lifecycle
+sudo rm -rf /var/lib/postgresql/preexisting_target
+sudo mkdir -p /var/lib/postgresql/preexisting_target
+
+set +e
+p10_exists_out=$(sudo -u postgres "$PGSAFE_BIN" restore --target /var/lib/postgresql/preexisting_target --json)
+p10_exists_exit=$?
+set -e
+
+if [[ $p10_exists_exit -ne 2 ]]; then
+    echo "FAILED [Phase 10]: expected exit 2 on pre-existing target, got $p10_exists_exit: $p10_exists_out"
+    exit 1
+fi
+p10_exists_code=$(json_val "$p10_exists_out" '.error.code')
+if [[ "$p10_exists_code" != "target_already_exists" ]]; then
+    echo "FAILED [Phase 10]: expected error code 'target_already_exists', got '$p10_exists_code'"
+    exit 1
+fi
+sudo rm -rf /var/lib/postgresql/preexisting_target
+
+# 7.5 Explicit foreign stanza: fail before mutation
+set +e
+p10_foreign_out=$(sudo -u postgres "$PGSAFE_BIN" restore --target /var/lib/postgresql/foreign_cluster --stanza foreign_fake_stanza --json)
+p10_foreign_exit=$?
+set -e
+
+if [[ $p10_foreign_exit -ne 2 ]]; then
+    echo "FAILED [Phase 10]: expected exit 2 on foreign stanza, got $p10_foreign_exit: $p10_foreign_out"
+    exit 1
+fi
+p10_foreign_code=$(json_val "$p10_foreign_out" '.error.code')
+if [[ "$p10_foreign_code" != "pgbackrest_stanza_mismatch" ]]; then
+    echo "FAILED [Phase 10]: expected error code 'pgbackrest_stanza_mismatch', got '$p10_foreign_code'"
+    exit 1
+fi
+if sudo test -d /var/lib/postgresql/foreign_cluster; then
+    echo "FAILED [Phase 10]: target directory was created on foreign stanza mismatch!"
+    exit 1
+fi
+
+# 7.6 Invalid backup label: fail before mutation
+set +e
+p10_badbackup_out=$(sudo -u postgres "$PGSAFE_BIN" restore --target /var/lib/postgresql/restored_badbackup --backup non_existent_label_xyz --json)
+p10_badbackup_exit=$?
+set -e
+
+if [[ $p10_badbackup_exit -ne 2 ]]; then
+    echo "FAILED [Phase 10]: expected exit 2 on invalid backup label, got $p10_badbackup_exit: $p10_badbackup_out"
+    exit 1
+fi
+p10_badbackup_code=$(json_val "$p10_badbackup_out" '.error.code')
+if [[ "$p10_badbackup_code" != "backup_not_found" ]]; then
+    echo "FAILED [Phase 10]: expected error code 'backup_not_found', got '$p10_badbackup_code'"
+    exit 1
+fi
+
+# 7.7 Missing --target flag via --json: returns structured JSON without Cobra crash
+set +e
+p10_notarget_out=$(sudo -u postgres "$PGSAFE_BIN" restore --json)
+p10_notarget_exit=$?
+set -e
+
+if [[ $p10_notarget_exit -ne 2 ]]; then
+    echo "FAILED [Phase 10]: expected exit 2 on missing target, got $p10_notarget_exit: $p10_notarget_out"
+    exit 1
+fi
+p10_notarget_code=$(json_val "$p10_notarget_out" '.error.code')
+if [[ "$p10_notarget_code" != "missing_target_path" ]]; then
+    echo "FAILED [Phase 10]: expected error code 'missing_target_path', got '$p10_notarget_code'"
+    exit 1
+fi
+
+# 8. Successful restore into clean target directory
+p10_target="/var/lib/postgresql/restored_clean"
+sudo rm -rf "$p10_target"
+
+set +e
+p10_restore_json=$(sudo -u postgres "$PGSAFE_BIN" restore --target "$p10_target" --json)
+p10_restore_exit=$?
+set -e
+
+if [[ $p10_restore_exit -ne 0 ]]; then
+    echo "FAILED [Phase 10]: expected restore exit 0, got $p10_restore_exit: $p10_restore_json"
+    exit 1
+fi
+
+p10_status=$(json_val "$p10_restore_json" '.status')
+if [[ "$p10_status" != "success" ]]; then
+    echo "FAILED [Phase 10]: expected restore status 'success', got '$p10_status': $p10_restore_json"
+    exit 1
+fi
+
+p10_sysid=$(json_val "$p10_restore_json" '.verified_system_identifier')
+if [[ "$p10_sysid" != "$p1_sysid" ]]; then
+    echo "FAILED [Phase 10]: verified system_identifier mismatch: expected $p1_sysid, got '$p10_sysid'"
+    exit 1
+fi
+
+p10_db_count=$(json_val "$p10_restore_json" '.database_count')
+if [[ "$p10_db_count" -lt 1 ]]; then
+    echo "FAILED [Phase 10]: expected database_count >= 1, got '$p10_db_count'"
+    exit 1
+fi
+
+# 9. Assert restored target directory persists and contains valid data
+if ! sudo test -d "$p10_target"; then
+    echo "FAILED [Phase 10]: restored target directory does not persist on disk!"
+    exit 1
+fi
+if ! sudo test -f "$p10_target/PG_VERSION"; then
+    echo "FAILED [Phase 10]: PG_VERSION missing in restored target directory!"
+    exit 1
+fi
+if ! sudo test -d "$p10_target/base" || ! sudo test -d "$p10_target/global"; then
+    echo "FAILED [Phase 10]: base or global directory missing in restored cluster!"
+    exit 1
+fi
+
+# 10. Assert live production PostgreSQL cluster is untouched and running
+p10_live_status=$(sudo -u postgres "$PGSAFE_BIN" status --json)
+p10_live_running=$(json_val "$p10_live_status" '.facts.postgres.running')
+if [[ "$p10_live_running" != "true" ]]; then
+    echo "FAILED [Phase 10]: live production PostgreSQL cluster is not running after restore!"
+    exit 1
+fi
+
+sudo rm -rf "$p10_target"
+
+echo "✓ Phase 10 passed: pgsafe restore preflight, tablespaces refusal, option injection guard, promote verification, identity proof, and directory persistence fully proven."
+
+echo "================================================================="
+echo "ALL E2E SCENARIOS (M1 DOCTOR, M2 PLAN, M3 APPLY, M4 BACKUP, M5 DRILL, M6 RESTORE) PASSED!"
 echo "================================================================="

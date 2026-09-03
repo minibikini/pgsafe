@@ -3,9 +3,10 @@ package domain
 import "fmt"
 
 const (
-	ErrCodeClusterAmbiguous = "postgres_cluster_ambiguous"
-	ErrCodeDiscoveryFailed  = "discovery_failed"
-	ErrCodeStanzaMismatch   = "pgbackrest_stanza_mismatch"
+	ErrCodeClusterAmbiguous       = "postgres_cluster_ambiguous"
+	ErrCodeDiscoveryFailed        = "discovery_failed"
+	ErrCodeStanzaMismatch         = "pgbackrest_stanza_mismatch"
+	ErrCodeTargetClusterMismatch  = "target_cluster_mismatch"
 )
 
 type OpError struct {
