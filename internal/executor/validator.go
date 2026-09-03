@@ -24,13 +24,50 @@ var allowedPgSettings = map[string]bool{
 }
 
 var (
-	stanzaRegex   = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,63}$`)
-	sha256Regex   = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	s3BucketRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+	stanzaRegex      = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,63}$`)
+	sha256Regex      = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	s3BucketRegex    = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+	systemIDRegex    = regexp.MustCompile(`^[0-9]{1,30}$`)
+	clusterNameRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,63}$`)
+	serviceUnitRegex = regexp.MustCompile(`^[a-zA-Z0-9_@.-]{1,128}\.service$`)
+	posixPathRegex   = regexp.MustCompile(`^/[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)*$`)
+	usernameRegex    = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	permsRegex       = regexp.MustCompile(`^0[0-7]{3}$`)
 )
 
 func hasControlChars(s string) bool {
 	return strings.ContainsAny(s, "\r\n\x00")
+}
+
+func validateFileStateBefore(before domain.FileState, opID string) *ApplyError {
+	if !before.Exists {
+		return nil
+	}
+	if !sha256Regex.MatchString(before.SHA256) {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: fmt.Sprintf("op %s: before.sha256 %q is not a valid 64-character hex SHA-256", opID, before.SHA256),
+		}
+	}
+	if !permsRegex.MatchString(before.Permissions) {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: fmt.Sprintf("op %s: before.permissions %q is not a valid 4-digit octal permission", opID, before.Permissions),
+		}
+	}
+	if before.Owner == "" || !usernameRegex.MatchString(before.Owner) || hasControlChars(before.Owner) {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: fmt.Sprintf("op %s: before.owner %q is not a valid username", opID, before.Owner),
+		}
+	}
+	if before.Group == "" || !usernameRegex.MatchString(before.Group) || hasControlChars(before.Group) {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: fmt.Sprintf("op %s: before.group %q is not a valid group name", opID, before.Group),
+		}
+	}
+	return nil
 }
 
 func ValidatePlanDocument(doc domain.PlanDocument) error {
@@ -41,40 +78,93 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 		}
 	}
 
-	if doc.TargetCluster.SystemIdentifier == "" {
-		return &ApplyError{
-			Code:    "plan_target_invalid",
-			Message: "plan target_cluster system_identifier is required",
-		}
-	}
-	if doc.TargetCluster.MajorVersion < 15 || doc.TargetCluster.MajorVersion > 18 {
-		return &ApplyError{
-			Code:    "plan_target_invalid",
-			Message: fmt.Sprintf("plan target_cluster major version %d is not supported", doc.TargetCluster.MajorVersion),
-		}
-	}
-	if doc.TargetCluster.ClusterName == "" || doc.TargetCluster.ServiceUnit == "" {
-		return &ApplyError{
-			Code:    "plan_target_invalid",
-			Message: "plan target_cluster must have cluster_name and service_unit",
-		}
-	}
-	if doc.TargetCluster.ClusterUser != "" && doc.TargetCluster.ClusterUser != "postgres" {
-		return &ApplyError{
-			Code:    "plan_target_invalid",
-			Message: fmt.Sprintf("target_cluster cluster_user %q is not supported (must be 'postgres')", doc.TargetCluster.ClusterUser),
-		}
-	}
-
-	expectedPgConfPath := fmt.Sprintf("/etc/postgresql/%d/%s/conf.d/99-pgsafe.conf", doc.TargetCluster.MajorVersion, doc.TargetCluster.ClusterName)
-
-	// 1. PostgresPostcondition (Mandatory)
+	// 1. Mandatory Postconditions Presence Check
 	if doc.PostgresPostcondition == nil {
 		return &ApplyError{
 			Code:    "plan_invalid",
 			Message: "plan document is missing required postgres_postcondition",
 		}
 	}
+	if doc.RepositoryPostcondition == nil {
+		return &ApplyError{
+			Code:    "plan_invalid",
+			Message: "plan document is missing required repository_postcondition",
+		}
+	}
+	if doc.SchedulePostcondition == nil {
+		return &ApplyError{
+			Code:    "plan_invalid",
+			Message: "plan document is missing required schedule_postcondition",
+		}
+	}
+
+	tc := doc.TargetCluster
+	if !systemIDRegex.MatchString(tc.SystemIdentifier) || hasControlChars(tc.SystemIdentifier) {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: fmt.Sprintf("invalid target_cluster system_identifier %q", tc.SystemIdentifier),
+		}
+	}
+	if tc.MajorVersion < 15 || tc.MajorVersion > 18 {
+		return &ApplyError{
+			Code:    "plan_target_invalid",
+			Message: fmt.Sprintf("plan target_cluster major version %d is not supported", tc.MajorVersion),
+		}
+	}
+	if !clusterNameRegex.MatchString(tc.ClusterName) || hasControlChars(tc.ClusterName) {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: fmt.Sprintf("invalid target_cluster cluster_name %q", tc.ClusterName),
+		}
+	}
+	if !serviceUnitRegex.MatchString(tc.ServiceUnit) || hasControlChars(tc.ServiceUnit) {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: fmt.Sprintf("invalid target_cluster service_unit %q", tc.ServiceUnit),
+		}
+	}
+	if tc.ClusterUser != "postgres" || hasControlChars(tc.ClusterUser) || !usernameRegex.MatchString(tc.ClusterUser) {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: fmt.Sprintf("target_cluster cluster_user %q is not supported (must be 'postgres')", tc.ClusterUser),
+		}
+	}
+	if tc.DataDirectory == "" {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: "target_cluster data_directory must not be empty",
+		}
+	}
+	cleanData := filepath.Clean(tc.DataDirectory)
+	if cleanData != tc.DataDirectory || !filepath.IsAbs(tc.DataDirectory) || hasControlChars(tc.DataDirectory) || !posixPathRegex.MatchString(tc.DataDirectory) || len(tc.DataDirectory) > 255 {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: fmt.Sprintf("invalid target_cluster data_directory %q", tc.DataDirectory),
+		}
+	}
+	if tc.SocketDirectory == "" {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: "target_cluster socket_directory must not be empty",
+		}
+	}
+	cleanSock := filepath.Clean(tc.SocketDirectory)
+	if cleanSock != tc.SocketDirectory || !filepath.IsAbs(tc.SocketDirectory) || hasControlChars(tc.SocketDirectory) || !posixPathRegex.MatchString(tc.SocketDirectory) || len(tc.SocketDirectory) > 255 {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: fmt.Sprintf("invalid target_cluster socket_directory %q", tc.SocketDirectory),
+		}
+	}
+	if tc.Port < 1 || tc.Port > 65535 {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: fmt.Sprintf("invalid target_cluster port %d (must be 1..65535)", tc.Port),
+		}
+	}
+
+	expectedPgConfPath := fmt.Sprintf("%s/%d/%s/conf.d/99-pgsafe.conf", domain.PostgresConfigBaseDir, doc.TargetCluster.MajorVersion, doc.TargetCluster.ClusterName)
+
+	// 1. PostgresPostcondition (Mandatory)
 	if !stanzaRegex.MatchString(doc.PostgresPostcondition.Stanza) {
 		return &ApplyError{
 			Code:    "plan_security_violation",
@@ -127,12 +217,6 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 	}
 
 	// 2. RepositoryPostcondition (Mandatory)
-	if doc.RepositoryPostcondition == nil {
-		return &ApplyError{
-			Code:    "plan_invalid",
-			Message: "plan document is missing required repository_postcondition",
-		}
-	}
 	repo := doc.RepositoryPostcondition
 	if !stanzaRegex.MatchString(repo.Stanza) {
 		return &ApplyError{
@@ -163,6 +247,14 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 		if repo.S3.Auth != domain.S3AuthAuto && repo.S3.Auth != domain.S3AuthShared {
 			return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("unauthorized S3 auth mode %q", repo.S3.Auth)}
 		}
+		if repo.S3.Auth == domain.S3AuthShared {
+			if !sha256Regex.MatchString(repo.S3.KeyFingerprint) || !sha256Regex.MatchString(repo.S3.SecretFingerprint) {
+				return &ApplyError{
+					Code:    "plan_security_violation",
+					Message: "repository postcondition S3 shared auth requires valid 64-character hex key_fingerprint and secret_fingerprint",
+				}
+			}
+		}
 	case domain.RepoTypePosix:
 		if repo.PosixPath == "" || !filepath.IsAbs(repo.PosixPath) || filepath.Clean(repo.PosixPath) != repo.PosixPath || hasControlChars(repo.PosixPath) {
 			return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("invalid POSIX repository path %q", repo.PosixPath)}
@@ -172,12 +264,6 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 	}
 
 	// 3. SchedulePostcondition (Mandatory)
-	if doc.SchedulePostcondition == nil {
-		return &ApplyError{
-			Code:    "plan_invalid",
-			Message: "plan document is missing required schedule_postcondition",
-		}
-	}
 	sched := doc.SchedulePostcondition
 	if !stanzaRegex.MatchString(sched.Stanza) {
 		return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("invalid schedule postcondition stanza %q", sched.Stanza)}
@@ -189,7 +275,54 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 		return &ApplyError{Code: "plan_security_violation", Message: "invalid diff_on_calendar expression"}
 	}
 
-	// 4. Operations Validation
+	// 4. Cross-Postcondition Coherence
+	if doc.PostgresPostcondition.Stanza != doc.RepositoryPostcondition.Stanza {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: fmt.Sprintf("stanza mismatch: postgres postcondition stanza %q != repository postcondition stanza %q", doc.PostgresPostcondition.Stanza, doc.RepositoryPostcondition.Stanza),
+		}
+	}
+	if doc.SchedulePostcondition.Stanza != doc.RepositoryPostcondition.Stanza {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: fmt.Sprintf("stanza mismatch: schedule postcondition stanza %q != repository postcondition stanza %q", doc.SchedulePostcondition.Stanza, doc.RepositoryPostcondition.Stanza),
+		}
+	}
+
+	var hasSecretMaterialize bool
+	var hasSecretRemove bool
+	for _, op := range doc.Operations {
+		if op.Kind == domain.OpSecretMaterialize {
+			hasSecretMaterialize = true
+		}
+		if op.Kind == domain.OpSecretRemove {
+			hasSecretRemove = true
+		}
+	}
+
+	if repo.Type == domain.RepoTypePosix && hasSecretMaterialize {
+		return &ApplyError{
+			Code:    "plan_security_violation",
+			Message: "secret materialize operation not permitted with POSIX repository",
+		}
+	}
+	if repo.Type == domain.RepoTypeS3 {
+		if repo.S3.Auth == domain.S3AuthAuto && hasSecretMaterialize {
+			return &ApplyError{
+				Code:    "plan_security_violation",
+				Message: "secret materialize operation not permitted with S3 auto auth mode",
+			}
+		}
+		if repo.S3.Auth == domain.S3AuthShared && hasSecretRemove {
+			return &ApplyError{
+				Code:    "plan_security_violation",
+				Message: "secret remove operation not permitted with S3 shared auth mode",
+			}
+		}
+	}
+
+	// 5. Operations Validation
+	seenIDs := make(map[string]struct{}, len(doc.Operations))
 	for idx, op := range doc.Operations {
 		if op.ID == "" {
 			return &ApplyError{
@@ -197,6 +330,13 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 				Message: fmt.Sprintf("operation at index %d is missing ID", idx),
 			}
 		}
+		if _, exists := seenIDs[op.ID]; exists {
+			return &ApplyError{
+				Code:    "plan_operation_invalid",
+				Message: fmt.Sprintf("duplicate operation ID %q at index %d", op.ID, idx),
+			}
+		}
+		seenIDs[op.ID] = struct{}{}
 
 		switch op.Kind {
 		case domain.OpPackageInstall:
@@ -225,6 +365,9 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 			canonicalConf := planner.GeneratePgBackRestConfFromPostcondition(doc.RepositoryPostcondition, doc.TargetCluster)
 			if op.File.Content != "" && strings.TrimSpace(op.File.Content) != strings.TrimSpace(canonicalConf) {
 				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: pgbackrest conf content does not match canonical postcondition", op.ID)}
+			}
+			if err := validateFileStateBefore(op.File.Before, op.ID); err != nil {
+				return err
 			}
 
 		case domain.OpSecretMaterialize:
@@ -265,6 +408,28 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 				}
 			}
 
+			if doc.RepositoryPostcondition.Type == domain.RepoTypeS3 && doc.RepositoryPostcondition.S3 != nil && doc.RepositoryPostcondition.S3.Auth == domain.S3AuthShared {
+				var keyFP, secFP string
+				for _, b := range op.SecretMaterialize.Bindings {
+					if b.TargetKey == "repo1-s3-key" {
+						keyFP = b.SourceFingerprint
+					}
+					if b.TargetKey == "repo1-s3-key-secret" {
+						secFP = b.SourceFingerprint
+					}
+				}
+				if keyFP != doc.RepositoryPostcondition.S3.KeyFingerprint || secFP != doc.RepositoryPostcondition.S3.SecretFingerprint {
+					return &ApplyError{
+						Code:    "plan_security_violation",
+						Message: fmt.Sprintf("op %s: secret materialize bindings fingerprints do not match repository postcondition fingerprints", op.ID),
+					}
+				}
+			}
+
+			if err := validateFileStateBefore(op.SecretMaterialize.Before, op.ID); err != nil {
+				return err
+			}
+
 		case domain.OpSecretRemove:
 			if op.SecretRemove == nil {
 				return &ApplyError{Code: "plan_operation_invalid", Message: fmt.Sprintf("op %s: secret remove details missing", op.ID)}
@@ -272,6 +437,24 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 			cleanPath := filepath.Clean(op.SecretRemove.Path)
 			if cleanPath != domain.ManagedSecretsFilePath {
 				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: secret remove path %q is not permitted", op.ID, op.SecretRemove.Path)}
+			}
+			if err := validateFileStateBefore(op.SecretRemove.Before, op.ID); err != nil {
+				return err
+			}
+
+		case domain.OpPgBackRestDefaultConfigRemove:
+			if op.DefaultConfigRemove == nil {
+				return &ApplyError{Code: "plan_operation_invalid", Message: fmt.Sprintf("op %s: default config remove details missing", op.ID)}
+			}
+			cleanPath := filepath.Clean(op.DefaultConfigRemove.Path)
+			if cleanPath != domain.DefaultPgBackRestConfPath {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: default config remove path %q is not permitted", op.ID, op.DefaultConfigRemove.Path)}
+			}
+			if op.Action != domain.ActionRemove {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: default config remove action must be remove", op.ID)}
+			}
+			if op.Category != domain.CategoryFiles {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: default config remove category must be files", op.ID)}
 			}
 
 		case domain.OpPostgresConfigWrite:
@@ -315,10 +498,19 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 					Message: fmt.Sprintf("op %s: config content does not match canonical pgsafe configuration", op.ID),
 				}
 			}
+			if err := validateFileStateBefore(op.PostgresConfig.Before, op.ID); err != nil {
+				return err
+			}
 
 		case domain.OpStanzaCreate:
 			if op.Stanza == nil {
 				return &ApplyError{Code: "plan_operation_invalid", Message: fmt.Sprintf("op %s: stanza details missing", op.ID)}
+			}
+			if !stanzaRegex.MatchString(op.Stanza.Stanza) || hasControlChars(op.Stanza.Stanza) {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: invalid stanza name %q", op.ID, op.Stanza.Stanza)}
+			}
+			if op.Stanza.Stanza != doc.RepositoryPostcondition.Stanza {
+				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: stanza %q does not match repository postcondition stanza %q", op.ID, op.Stanza.Stanza, doc.RepositoryPostcondition.Stanza)}
 			}
 			if op.Stanza.TargetSystemIdentifier != doc.TargetCluster.SystemIdentifier {
 				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: stanza system_identifier mismatch (%s != %s)", op.ID, op.Stanza.TargetSystemIdentifier, doc.TargetCluster.SystemIdentifier)}
@@ -346,6 +538,9 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 			if op.Systemd.Content != "" && strings.TrimSpace(op.Systemd.Content) != strings.TrimSpace(canonicalUnit) {
 				return &ApplyError{Code: "plan_security_violation", Message: fmt.Sprintf("op %s: systemd unit content does not match canonical generator", op.ID)}
 			}
+			if err := validateFileStateBefore(op.Systemd.Before, op.ID); err != nil {
+				return err
+			}
 
 		case domain.OpSystemdDaemonReload:
 			// Barrier operation: allowed without custom payload
@@ -371,6 +566,62 @@ func ValidatePlanDocument(doc domain.PlanDocument) error {
 				Code:    "plan_operation_unsupported",
 				Message: fmt.Sprintf("op %s: unsupported operation kind %q", op.ID, op.Kind),
 			}
+		}
+	}
+
+	// 5. Systemd Semantic Operation Closure
+	var hasUnitWrite bool
+	var daemonReloadCount int
+	var lastUnitWriteIdx = -1
+	var daemonReloadIdx = -1
+	var firstEnableStartIdx = -1
+
+	for i, op := range doc.Operations {
+		if op.Kind == domain.OpSystemdUnitWrite {
+			hasUnitWrite = true
+			lastUnitWriteIdx = i
+		}
+		if op.Kind == domain.OpSystemdDaemonReload {
+			daemonReloadCount++
+			daemonReloadIdx = i
+		}
+		if op.Kind == domain.OpSystemdUnitEnableStart {
+			if firstEnableStartIdx == -1 {
+				firstEnableStartIdx = i
+			}
+		}
+	}
+
+	if daemonReloadCount > 1 {
+		return &ApplyError{
+			Code:    "plan_operation_invalid",
+			Message: fmt.Sprintf("plan contains %d systemd.daemon_reload operations; maximum 1 permitted", daemonReloadCount),
+		}
+	}
+
+	if hasUnitWrite {
+		if daemonReloadCount != 1 {
+			return &ApplyError{
+				Code:    "plan_invalid",
+				Message: "plan contains systemd.unit_write but lacks required systemd.daemon_reload barrier",
+			}
+		}
+		if daemonReloadIdx < lastUnitWriteIdx {
+			return &ApplyError{
+				Code:    "plan_operation_invalid",
+				Message: "systemd.daemon_reload must occur after all systemd.unit_write operations",
+			}
+		}
+		if firstEnableStartIdx != -1 && daemonReloadIdx > firstEnableStartIdx {
+			return &ApplyError{
+				Code:    "plan_operation_invalid",
+				Message: "systemd.daemon_reload must occur before systemd.unit_enable_start",
+			}
+		}
+	} else if daemonReloadCount != 0 {
+		return &ApplyError{
+			Code:    "plan_operation_invalid",
+			Message: "plan contains standalone systemd.daemon_reload without systemd.unit_write",
 		}
 	}
 

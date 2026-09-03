@@ -231,7 +231,21 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 		})
 	}
 
-	expectedPgConfPath := fmt.Sprintf("/etc/postgresql/%d/%s/conf.d/99-pgsafe.conf", pg.MajorVersion, pg.ClusterName)
+	// 8b. Default unconfigured pgBackRest package template cleanup (/etc/pgbackrest.conf)
+	if !state.Recovery.PgBackRest.Installed || state.Host.ConfigState.DefaultFileExists {
+		ops = append(ops, domain.Operation{
+			ID:       "remove_default_pgbackrest_conf",
+			Kind:     domain.OpPgBackRestDefaultConfigRemove,
+			Category: domain.CategoryFiles,
+			Action:   domain.ActionRemove,
+			Summary:  domain.DefaultPgBackRestConfPath,
+			DefaultConfigRemove: &domain.DefaultConfigRemoveOperation{
+				Path: domain.DefaultPgBackRestConfPath,
+			},
+		})
+	}
+
+	expectedPgConfPath := fmt.Sprintf("%s/%d/%s/conf.d/99-pgsafe.conf", domain.PostgresConfigBaseDir, pg.MajorVersion, pg.ClusterName)
 	expectedPgConf := GeneratePostgresConf(cfg.Stanza)
 	pgConfNeedsWrite := !state.Host.PostgresConfigState.Exists ||
 		strings.TrimSpace(state.Host.PostgresConfigState.Content) != strings.TrimSpace(expectedPgConf) ||
@@ -485,7 +499,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 	var unitWritten bool
 
 	// full service
-	if !sysd.FullService.Exists || strings.TrimSpace(sysd.FullService.Content) != strings.TrimSpace(fullSvcContent) {
+	if unitNeedsWrite(sysd.FullService, fullSvcContent) {
 		unitWritten = true
 		ops = append(ops, domain.Operation{
 			ID:       "create_full_service",
@@ -499,20 +513,14 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 				Content:      fullSvcContent,
 				MustNotExist: !sysd.FullService.Exists,
 				ExpectedHash: sysd.FullService.Hash,
-				Before: domain.FileState{
-					Exists:      sysd.FullService.Exists,
-					SHA256:      sysd.FullService.Hash,
-					Owner:       "root",
-					Group:       "root",
-					Permissions: "0644",
-				},
+				Before:       unitBeforeState(sysd.FullService),
 			},
 		})
 	}
 
 	// full timer
 	var fullTimerNeedsEnable bool
-	if !sysd.FullTimer.Exists || strings.TrimSpace(sysd.FullTimer.Content) != strings.TrimSpace(fullTmrContent) {
+	if unitNeedsWrite(sysd.FullTimer, fullTmrContent) {
 		unitWritten = true
 		fullTimerNeedsEnable = true
 		ops = append(ops, domain.Operation{
@@ -528,13 +536,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 				OnCalendar:   cfg.Schedule.FullOnCalendar,
 				MustNotExist: !sysd.FullTimer.Exists,
 				ExpectedHash: sysd.FullTimer.Hash,
-				Before: domain.FileState{
-					Exists:      sysd.FullTimer.Exists,
-					SHA256:      sysd.FullTimer.Hash,
-					Owner:       "root",
-					Group:       "root",
-					Permissions: "0644",
-				},
+				Before:       unitBeforeState(sysd.FullTimer),
 			},
 		})
 	} else if !sysd.FullTimer.Enabled || !sysd.FullTimer.Active {
@@ -542,7 +544,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 	}
 
 	// diff service
-	if !sysd.DiffService.Exists || strings.TrimSpace(sysd.DiffService.Content) != strings.TrimSpace(diffSvcContent) {
+	if unitNeedsWrite(sysd.DiffService, diffSvcContent) {
 		unitWritten = true
 		ops = append(ops, domain.Operation{
 			ID:       "create_diff_service",
@@ -556,20 +558,14 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 				Content:      diffSvcContent,
 				MustNotExist: !sysd.DiffService.Exists,
 				ExpectedHash: sysd.DiffService.Hash,
-				Before: domain.FileState{
-					Exists:      sysd.DiffService.Exists,
-					SHA256:      sysd.DiffService.Hash,
-					Owner:       "root",
-					Group:       "root",
-					Permissions: "0644",
-				},
+				Before:       unitBeforeState(sysd.DiffService),
 			},
 		})
 	}
 
 	// diff timer
 	var diffTimerNeedsEnable bool
-	if !sysd.DiffTimer.Exists || strings.TrimSpace(sysd.DiffTimer.Content) != strings.TrimSpace(diffTmrContent) {
+	if unitNeedsWrite(sysd.DiffTimer, diffTmrContent) {
 		unitWritten = true
 		diffTimerNeedsEnable = true
 		ops = append(ops, domain.Operation{
@@ -585,13 +581,7 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 				OnCalendar:   cfg.Schedule.DiffOnCalendar,
 				MustNotExist: !sysd.DiffTimer.Exists,
 				ExpectedHash: sysd.DiffTimer.Hash,
-				Before: domain.FileState{
-					Exists:      sysd.DiffTimer.Exists,
-					SHA256:      sysd.DiffTimer.Hash,
-					Owner:       "root",
-					Group:       "root",
-					Permissions: "0644",
-				},
+				Before:       unitBeforeState(sysd.DiffTimer),
 			},
 		})
 	} else if !sysd.DiffTimer.Enabled || !sysd.DiffTimer.Active {
@@ -682,12 +672,23 @@ func (p *DefaultPlanner) Plan(state domain.PlanningState, cfg domain.DesiredConf
 
 	var s3Post *domain.S3Postcondition
 	if cfg.Repository.Type == domain.RepoTypeS3 {
+		var keyFP, secFP string
+		for _, b := range state.Host.SecretSource.Bindings {
+			if b.TargetKey == "repo1-s3-key" {
+				keyFP = b.SourceFingerprint
+			}
+			if b.TargetKey == "repo1-s3-key-secret" {
+				secFP = b.SourceFingerprint
+			}
+		}
 		s3Post = &domain.S3Postcondition{
-			Bucket:   cfg.Repository.Bucket,
-			Region:   cfg.Repository.Region,
-			Endpoint: cfg.Repository.Endpoint,
-			Prefix:   cfg.Repository.Prefix,
-			Auth:     cfg.Repository.S3Auth,
+			Bucket:            cfg.Repository.Bucket,
+			Region:            cfg.Repository.Region,
+			Endpoint:          cfg.Repository.Endpoint,
+			Prefix:            cfg.Repository.Prefix,
+			Auth:              cfg.Repository.S3Auth,
+			KeyFingerprint:    keyFP,
+			SecretFingerprint: secFP,
 		}
 	}
 
@@ -856,4 +857,37 @@ func GeneratePgBackRestConfFromPostcondition(repo *domain.RepositoryPostconditio
 	}
 	return GeneratePgBackRestConf(cfg, pg)
 }
+
+func unitBeforeState(u domain.UnitState) domain.FileState {
+	if !u.Exists {
+		return domain.FileState{Exists: false}
+	}
+	return domain.FileState{
+		Exists:      true,
+		SHA256:      u.Hash,
+		Owner:       u.Owner,
+		Group:       u.Group,
+		Permissions: u.Permissions,
+	}
+}
+
+func unitNeedsWrite(u domain.UnitState, expectedContent string) bool {
+	if !u.Exists {
+		return true
+	}
+	if strings.TrimSpace(u.Content) != strings.TrimSpace(expectedContent) {
+		return true
+	}
+	if u.Permissions != "" && u.Permissions != "0644" {
+		return true
+	}
+	if u.Owner != "" && u.Owner != "root" {
+		return true
+	}
+	if u.Group != "" && u.Group != "root" {
+		return true
+	}
+	return false
+}
+
 

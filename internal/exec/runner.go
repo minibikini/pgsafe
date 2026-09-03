@@ -6,6 +6,23 @@ import (
 	"os/exec"
 )
 
+var ErrNotFound = exec.ErrNotFound
+
+// AsExitError returns *exec.ExitError if err represents a normal process exit with non-zero exit code.
+func AsExitError(err error) (*exec.ExitError, bool) {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr, true
+	}
+	return nil, false
+}
+
+// IsNormalExit checks whether the error represents a process that executed and returned a non-zero exit code.
+func IsNormalExit(err error) bool {
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr)
+}
+
 type CommandResult struct {
 	Stdout   []byte
 	Stderr   []byte

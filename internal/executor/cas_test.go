@@ -17,6 +17,97 @@ import (
 	"github.com/minibikini/pgsafe/internal/postgres"
 )
 
+func newTestExecutor(t *testing.T, tempDir string, doc *domain.PlanDocument, runner exec.CommandRunner) *executor.Executor {
+	origPgDir := domain.PostgresConfigBaseDir
+	domain.PostgresConfigBaseDir = tempDir
+	t.Cleanup(func() { domain.PostgresConfigBaseDir = origPgDir })
+
+	origSysd := executor.SystemdUnitsDir
+	executor.SystemdUnitsDir = tempDir
+	t.Cleanup(func() { executor.SystemdUnitsDir = origSysd })
+
+	origConf := domain.ManagedConfFilePath
+	domain.ManagedConfFilePath = filepath.Join(tempDir, "pgsafe.conf")
+	t.Cleanup(func() { domain.ManagedConfFilePath = origConf })
+
+	pgConfDir := filepath.Join(tempDir, "16", "main", "conf.d")
+	_ = os.MkdirAll(pgConfDir, 0755)
+	pgConfPath := filepath.Join(pgConfDir, "99-pgsafe.conf")
+	doc.PostgresPostcondition.ConfigPath = pgConfPath
+	_ = os.WriteFile(pgConfPath, []byte(planner.GeneratePostgresConf("main")), 0640)
+
+	// Base pgbackrest.conf if not touched by doc
+	hasFileWrite := false
+	for _, op := range doc.Operations {
+		if op.Kind == domain.OpFileWrite {
+			hasFileWrite = true
+			break
+		}
+	}
+	if !hasFileWrite {
+		_ = os.WriteFile(domain.ManagedConfFilePath, []byte(planner.GeneratePgBackRestConfFromPostcondition(doc.RepositoryPostcondition, doc.TargetCluster)), 0640)
+	}
+
+	// Base systemd units if not touched by doc
+	writtenUnits := make(map[string]bool)
+	for _, op := range doc.Operations {
+		if op.Kind == domain.OpSystemdUnitWrite && op.Systemd != nil {
+			writtenUnits[op.Systemd.UnitName] = true
+		}
+	}
+	if !writtenUnits["pgsafe-backup-full.service"] {
+		_ = os.WriteFile(filepath.Join(tempDir, "pgsafe-backup-full.service"), []byte(planner.GenerateBackupServiceContent("main", "full")), 0644)
+	}
+	if !writtenUnits["pgsafe-backup-diff.service"] {
+		_ = os.WriteFile(filepath.Join(tempDir, "pgsafe-backup-diff.service"), []byte(planner.GenerateBackupServiceContent("main", "diff")), 0644)
+	}
+	if !writtenUnits["pgsafe-backup-full.timer"] {
+		_ = os.WriteFile(filepath.Join(tempDir, "pgsafe-backup-full.timer"), []byte(planner.GenerateBackupTimerContent("main", "full", doc.SchedulePostcondition.FullOnCalendar)), 0644)
+	}
+	if !writtenUnits["pgsafe-backup-diff.timer"] {
+		_ = os.WriteFile(filepath.Join(tempDir, "pgsafe-backup-diff.timer"), []byte(planner.GenerateBackupTimerContent("main", "diff", doc.SchedulePostcondition.DiffOnCalendar)), 0644)
+	}
+
+	mockC := &casMockConn{
+		entries: []postgres.FileSettingEntry{
+			{Name: "wal_level", Setting: "replica", SourceFile: pgConfPath, SeqNo: 1, Applied: true},
+			{Name: "archive_mode", Setting: "on", SourceFile: pgConfPath, SeqNo: 2, Applied: true},
+			{Name: "archive_command", Setting: planner.GenerateArchiveCommand("main"), SourceFile: pgConfPath, SeqNo: 3, Applied: true},
+		},
+	}
+
+	e := &executor.Executor{
+		Runner: runner,
+		Discoverer: &fakeDiscoverer{
+			facts: domain.Facts{
+				Postgres: domain.PostgresFacts{
+					Running:          true,
+					Inspectable:      true,
+					Version:          "16.1",
+					MajorVersion:     16,
+					ClusterName:      "main",
+					SystemIdentifier: "1234567890",
+					Port:             5432,
+					DataDirectory:    "/var/lib/postgresql/16/main",
+					SocketDirectory:  "/var/run/postgresql",
+					ClusterUser:      "postgres",
+					ServiceUnit:      "postgresql@16-main.service",
+					SettingSources: map[string]domain.SettingSourceFact{
+						"wal_level":       {SourceFile: pgConfPath, Value: "replica"},
+						"archive_mode":    {SourceFile: pgConfPath, Value: "on"},
+						"archive_command": {SourceFile: pgConfPath, Value: planner.GenerateArchiveCommand("main")},
+					},
+				},
+			},
+		},
+		Connector: func(ctx context.Context, connString string) (postgres.Connection, error) {
+			return mockC, nil
+		},
+	}
+	executor.MockTestIdentity(e)
+	return e
+}
+
 type casMockConn struct {
 	entries []postgres.FileSettingEntry
 }
@@ -87,11 +178,15 @@ func (r *casMockRows) Conn() *pgx.Conn { return nil }
 
 
 type recordingRunner struct {
-	commands [][]string
-	runFn    func(ctx context.Context, name string, args ...string) (exec.CommandResult, error)
+	commands   [][]string
+	runFn      func(ctx context.Context, name string, args ...string) (exec.CommandResult, error)
+	lookPathFn func(file string) (string, error)
 }
 
 func (r *recordingRunner) LookPath(file string) (string, error) {
+	if r.lookPathFn != nil {
+		return r.lookPathFn(file)
+	}
 	return "/bin/" + file, nil
 }
 
@@ -100,6 +195,35 @@ func (r *recordingRunner) Run(ctx context.Context, name string, args ...string) 
 	r.commands = append(r.commands, full)
 	if r.runFn != nil {
 		return r.runFn(ctx, name, args...)
+	}
+	return r.defaultRun(ctx, name, args...)
+}
+
+func (r *recordingRunner) defaultRun(ctx context.Context, name string, args ...string) (exec.CommandResult, error) {
+	if name == "runuser" {
+		return exec.CommandResult{
+			ExitCode: 0,
+			Stdout:   []byte(`[{"name":"main","status":{"code":0},"db":[{"id":1,"system-id":1234567890}]}]`),
+		}, nil
+	}
+	if name == "systemctl" && len(args) > 1 {
+		if args[0] == "show" {
+			frag := ""
+			p := filepath.Join(executor.SystemdUnitsDir, args[1])
+			if _, err := os.Stat(p); err == nil {
+				frag = p
+			}
+			return exec.CommandResult{
+				ExitCode: 0,
+				Stdout:   []byte(fmt.Sprintf("FragmentPath=%s\nDropInPaths=\nNeedDaemonReload=no\n", frag)),
+			}, nil
+		}
+		if args[0] == "is-enabled" {
+			return exec.CommandResult{ExitCode: 0, Stdout: []byte("enabled\n")}, nil
+		}
+		if args[0] == "is-active" {
+			return exec.CommandResult{ExitCode: 0, Stdout: []byte("active\n")}, nil
+		}
 	}
 	return exec.CommandResult{ExitCode: 0}, nil
 }
@@ -130,7 +254,7 @@ func TestExecutor_CAS_FileWrite_KillAndRerun(t *testing.T) {
 	}
 
 	runner := &recordingRunner{}
-	engine := &executor.Executor{Runner: runner}
+	engine := newTestExecutor(t, tempDir, &doc, runner)
 
 	// First run writes the file
 	report1, err1 := engine.Execute(context.Background(), doc, executor.ExecuteOptions{})
@@ -171,6 +295,14 @@ func TestExecutor_CAS_SecretMaterialize_KillAndRerun(t *testing.T) {
 	envGetter := func(k string) string { return envMap[k] }
 
 	doc := validDoc("main")
+	doc.RepositoryPostcondition.Type = domain.RepoTypeS3
+	doc.RepositoryPostcondition.S3 = &domain.S3Postcondition{
+		Bucket:            "test-bucket",
+		Region:            "us-east-1",
+		Auth:              domain.S3AuthShared,
+		KeyFingerprint:    keyFP,
+		SecretFingerprint: secFP,
+	}
 	doc.Operations = []domain.Operation{
 		{
 			ID:       "mat_sec",
@@ -192,10 +324,8 @@ func TestExecutor_CAS_SecretMaterialize_KillAndRerun(t *testing.T) {
 	}
 
 	runner := &recordingRunner{}
-	engine := &executor.Executor{
-		Runner:    runner,
-		EnvGetter: envGetter,
-	}
+	engine := newTestExecutor(t, tempDir, &doc, runner)
+	engine.EnvGetter = envGetter
 
 	// First run
 	report1, err1 := engine.Execute(context.Background(), doc, executor.ExecuteOptions{})
@@ -220,11 +350,18 @@ func TestExecutor_CAS_SecretMaterialize_KillAndRerun(t *testing.T) {
 func TestExecutor_CAS_Systemd_KillAndRerun(t *testing.T) {
 	doc := validDoc("main")
 
+	tempDir := t.TempDir()
+	origSysd := executor.SystemdUnitsDir
+	executor.SystemdUnitsDir = tempDir
+	defer func() { executor.SystemdUnitsDir = origSysd }()
+	unitPath := filepath.Join(tempDir, "pgsafe-backup-full.timer")
+
 	var unitsWritten bool
 	var daemonReloaded bool
 	var enabledStarted bool
 
-	runner := &recordingRunner{
+	var runner *recordingRunner
+	runner = &recordingRunner{
 		runFn: func(ctx context.Context, name string, args ...string) (exec.CommandResult, error) {
 			if name == "systemctl" && len(args) > 0 {
 				switch args[0] {
@@ -232,29 +369,28 @@ func TestExecutor_CAS_Systemd_KillAndRerun(t *testing.T) {
 					daemonReloaded = true
 					return exec.CommandResult{ExitCode: 0}, nil
 				case "is-enabled":
-					if enabledStarted {
+					if args[1] != "pgsafe-backup-full.timer" || enabledStarted {
 						return exec.CommandResult{ExitCode: 0, Stdout: []byte("enabled\n")}, nil
 					}
 					return exec.CommandResult{ExitCode: 1, Stdout: []byte("disabled\n")}, nil
 				case "is-active":
-					if enabledStarted {
+					if args[1] != "pgsafe-backup-full.timer" || enabledStarted {
 						return exec.CommandResult{ExitCode: 0, Stdout: []byte("active\n")}, nil
 					}
 					return exec.CommandResult{ExitCode: 1, Stdout: []byte("inactive\n")}, nil
+				case "show":
+					return exec.CommandResult{
+						ExitCode: 0,
+						Stdout:   []byte("FragmentPath=" + filepath.Join(tempDir, args[1]) + "\nDropInPaths=\nNeedDaemonReload=no\n"),
+					}, nil
 				case "enable":
 					enabledStarted = true
 					return exec.CommandResult{ExitCode: 0}, nil
 				}
 			}
-			return exec.CommandResult{ExitCode: 0}, nil
+			return runner.defaultRun(ctx, name, args...)
 		},
 	}
-
-	tempDir := t.TempDir()
-	origSysd := executor.SystemdUnitsDir
-	executor.SystemdUnitsDir = tempDir
-	defer func() { executor.SystemdUnitsDir = origSysd }()
-	unitPath := filepath.Join(tempDir, "pgsafe-backup-full.timer")
 
 	doc.Operations = []domain.Operation{
 		{
@@ -289,10 +425,13 @@ func TestExecutor_CAS_Systemd_KillAndRerun(t *testing.T) {
 	// Point unit target path to tempDir for test
 	canonicalContent := planner.GenerateBackupTimerContent("main", "full", doc.SchedulePostcondition.FullOnCalendar)
 	_ = os.WriteFile(unitPath, []byte(canonicalContent), 0644)
+	svcPath := filepath.Join(tempDir, "pgsafe-backup-full.service")
+	canonicalSvc := planner.GenerateBackupServiceContent("main", "full")
+	_ = os.WriteFile(svcPath, []byte(canonicalSvc), 0644)
 	unitsWritten = true
 	_ = unitsWritten
 
-	engine := &executor.Executor{Runner: runner}
+	engine := newTestExecutor(t, tempDir, &doc, runner)
 
 	// First execution with units already written to disk
 	report1, err1 := engine.Execute(context.Background(), doc, executor.ExecuteOptions{})
@@ -338,6 +477,7 @@ func TestExecutor_CAS_Systemd_KillAndRerun(t *testing.T) {
 
 // 4. Stanza created -> kill -> rerun -> stanza ALREADY
 func TestExecutor_CAS_Stanza_KillAndRerun(t *testing.T) {
+	tempDir := t.TempDir()
 	doc := validDoc("main")
 	doc.Operations = []domain.Operation{
 		{
@@ -353,25 +493,26 @@ func TestExecutor_CAS_Stanza_KillAndRerun(t *testing.T) {
 	}
 
 	var stanzaExists bool
-	runner := &recordingRunner{
+	var runner *recordingRunner
+	runner = &recordingRunner{
 		runFn: func(ctx context.Context, name string, args ...string) (exec.CommandResult, error) {
 			for _, a := range args {
 				if a == "info" {
 					if stanzaExists {
-						return exec.CommandResult{ExitCode: 0, Stdout: []byte(`[{"db":[{"system-id":1234567890}]}]`)}, nil
+						return exec.CommandResult{ExitCode: 0, Stdout: []byte(`[{"name":"main","status":{"code":0},"db":[{"id":1,"system-id":1234567890}]}]`)}, nil
 					}
-					return exec.CommandResult{ExitCode: 1, Stderr: []byte("stanza not found")}, nil
+					return exec.CommandResult{ExitCode: 0, Stdout: []byte(`[{"name":"main","status":{"code":1,"message":"missing stanza path"}}]`)}, nil
 				}
 				if a == "stanza-create" {
 					stanzaExists = true
 					return exec.CommandResult{ExitCode: 0}, nil
 				}
 			}
-			return exec.CommandResult{ExitCode: 0}, nil
+			return runner.defaultRun(ctx, name, args...)
 		},
 	}
 
-	engine := &executor.Executor{Runner: runner}
+	engine := newTestExecutor(t, tempDir, &doc, runner)
 
 	// Run 1: creates stanza
 	rep1, err1 := engine.Execute(context.Background(), doc, executor.ExecuteOptions{})
@@ -394,6 +535,7 @@ func TestExecutor_CAS_Stanza_KillAndRerun(t *testing.T) {
 
 // 5. Postgres restarted -> kill -> rerun -> restart ALREADY
 func TestExecutor_CAS_PostgresRestart_KillAndRerun(t *testing.T) {
+	tempDir := t.TempDir()
 	doc := validDoc("main")
 	doc.Operations = []domain.Operation{
 		{
@@ -411,30 +553,18 @@ func TestExecutor_CAS_PostgresRestart_KillAndRerun(t *testing.T) {
 	}
 
 	var restarted bool
-	mockC := &casMockConn{
-		entries: []postgres.FileSettingEntry{
-			{Name: "wal_level", Setting: "replica", SourceFile: doc.PostgresPostcondition.ConfigPath, SeqNo: 1, Applied: true},
-			{Name: "archive_mode", Setting: "on", SourceFile: doc.PostgresPostcondition.ConfigPath, SeqNo: 2, Applied: true},
-			{Name: "archive_command", Setting: planner.GenerateArchiveCommand("main"), SourceFile: doc.PostgresPostcondition.ConfigPath, SeqNo: 3, Applied: true},
-		},
-	}
-
-	runner := &recordingRunner{
+	var runner *recordingRunner
+	runner = &recordingRunner{
 		runFn: func(ctx context.Context, name string, args ...string) (exec.CommandResult, error) {
 			if name == "systemctl" && len(args) > 0 && args[0] == "restart" {
 				restarted = true
 				return exec.CommandResult{ExitCode: 0}, nil
 			}
-			return exec.CommandResult{ExitCode: 0}, nil
+			return runner.defaultRun(ctx, name, args...)
 		},
 	}
 
-	engine := &executor.Executor{
-		Runner: runner,
-		Connector: func(ctx context.Context, connString string) (postgres.Connection, error) {
-			return mockC, nil
-		},
-	}
+	engine := newTestExecutor(t, tempDir, &doc, runner)
 
 	// Effective settings already match postcondition -> evaluates to ALREADY_SATISFIED!
 	rep, err := engine.Execute(context.Background(), doc, executor.ExecuteOptions{})
@@ -477,12 +607,14 @@ func TestExecutor_CAS_ExternalFileChanged_Conflict(t *testing.T) {
 					Exists:      true,
 					SHA256:      plannedHash,
 					Permissions: "0640",
+					Owner:       "root",
+					Group:       "postgres",
 				},
 			},
 		},
 	}
 
-	engine := &executor.Executor{Runner: &recordingRunner{}}
+	engine := newTestExecutor(t, tempDir, &doc, &recordingRunner{})
 
 	report, err := engine.Execute(context.Background(), doc, executor.ExecuteOptions{})
 	if err == nil {
@@ -519,6 +651,14 @@ func TestExecutor_CAS_SecretRotated_Conflict(t *testing.T) {
 	}
 
 	doc := validDoc("main")
+	doc.RepositoryPostcondition.Type = domain.RepoTypeS3
+	doc.RepositoryPostcondition.S3 = &domain.S3Postcondition{
+		Bucket:            "test-bucket",
+		Region:            "us-east-1",
+		Auth:              domain.S3AuthShared,
+		KeyFingerprint:    oldKeyFP,
+		SecretFingerprint: secFP,
+	}
 	doc.Operations = []domain.Operation{
 		{
 			ID:       "mat_sec",
@@ -539,10 +679,8 @@ func TestExecutor_CAS_SecretRotated_Conflict(t *testing.T) {
 		},
 	}
 
-	engine := &executor.Executor{
-		Runner:    &recordingRunner{},
-		EnvGetter: envGetter,
-	}
+	engine := newTestExecutor(t, tempDir, &doc, &recordingRunner{})
+	engine.EnvGetter = envGetter
 
 	report, err := engine.Execute(context.Background(), doc, executor.ExecuteOptions{})
 	if err == nil {
@@ -587,12 +725,14 @@ func TestExecutor_CAS_DesiredBytesWrongPermissions_RepairsMetadata(t *testing.T)
 					Exists:      true,
 					SHA256:      executor.HashString(desiredContent),
 					Permissions: "0600",
+					Owner:       "root",
+					Group:       "postgres",
 				},
 			},
 		},
 	}
 
-	engine := &executor.Executor{Runner: &recordingRunner{}}
+	engine := newTestExecutor(t, tempDir, &doc, &recordingRunner{})
 
 	// Should not conflict! Evaluates to PENDING (metadata repair) and applies
 	report, err := engine.Execute(context.Background(), doc, executor.ExecuteOptions{})
@@ -642,7 +782,7 @@ func TestExecutor_CAS_NeitherBeforeNorAfter_Conflict(t *testing.T) {
 		},
 	}
 
-	engine := &executor.Executor{Runner: &recordingRunner{}}
+	engine := newTestExecutor(t, tempDir, &doc, &recordingRunner{})
 
 	report, err := engine.Execute(context.Background(), doc, executor.ExecuteOptions{})
 	if err == nil {

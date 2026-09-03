@@ -17,6 +17,11 @@ if [[ ! -x "$PGSAFE_BIN" ]]; then
     exit 1
 fi
 
+if ! dpkg -s pgbackrest >/dev/null 2>&1; then
+    sudo rm -f /etc/pgbackrest.conf
+    sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" pgbackrest
+fi
+
 DUMMY_PID=""
 DUMMY_SOCK="/var/run/postgresql/.s.PGSQL.9999"
 DUMMY_CLUSTER="/var/lib/postgresql/dummy_cluster"
@@ -390,6 +395,9 @@ sudo bash -c "cat <<EOF > /tmp/no_postcond_plan.json
     \"cluster_name\": \"main\",
     \"service_unit\": \"postgresql@16-main.service\",
     \"system_identifier\": \"$p1_sysid\",
+    \"data_directory\": \"/var/lib/postgresql/16/main\",
+    \"socket_directory\": \"/var/run/postgresql\",
+    \"port\": 5432,
     \"cluster_user\": \"postgres\"
   },
   \"current_status\": \"unsafe\",
@@ -426,6 +434,9 @@ sudo bash -c "cat <<EOF > /tmp/evil_plan.json
     \"cluster_name\": \"main\",
     \"service_unit\": \"postgresql@16-main.service\",
     \"system_identifier\": \"$p1_sysid\",
+    \"data_directory\": \"/var/lib/postgresql/16/main\",
+    \"socket_directory\": \"/var/run/postgresql\",
+    \"port\": 5432,
     \"cluster_user\": \"postgres\"
   },
   \"current_status\": \"unsafe\",
@@ -498,6 +509,9 @@ sudo bash -c "cat <<EOF > /tmp/stale_target_plan.json
     \"cluster_name\": \"main\",
     \"service_unit\": \"postgresql@16-main.service\",
     \"system_identifier\": \"9999999999999999999\",
+    \"data_directory\": \"/var/lib/postgresql/16/main\",
+    \"socket_directory\": \"/var/run/postgresql\",
+    \"port\": 5432,
     \"cluster_user\": \"postgres\"
   },
   \"current_status\": \"unsafe\",
@@ -777,6 +791,171 @@ fi
 
 echo "✓ Phase 8.2 passed: pgsafe doctor confirmed status=SAFE (exit 0) with verified recovery drill."
 
+# -------------------------------------------------------------
+# Phase 9: Clean-host package absent workflow (Pass 3.2i)
+# -------------------------------------------------------------
+echo "[Phase 9] Testing clean-host package absent apply workflow..."
+# 1. Purge pgbackrest package from system
+sudo apt-get remove --purge -y pgbackrest
+sudo rm -rf /etc/pgbackrest /var/lib/pgbackrest
+
+# 2. Assert that pgbackrest is absent
+set +e
+p9_dpkg_out=$(dpkg -s pgbackrest 2>&1)
+p9_dpkg_exit=$?
+set -e
+
+if [[ $p9_dpkg_exit -eq 0 ]]; then
+    echo "FAILED [Phase 9]: pgbackrest should be absent after purge"
+    exit 1
+fi
+if ! echo "$p9_dpkg_out" | grep -q "is not installed"; then
+    echo "FAILED [Phase 9]: dpkg -s stderr did not indicate package absence: $p9_dpkg_out"
+    exit 1
+fi
+
+# 3. Clean up systemd units and configs
+sudo systemctl stop pgsafe-backup-full.timer pgsafe-backup-diff.timer pgsafe-backup-full.service pgsafe-backup-diff.service 2>/dev/null || true
+sudo rm -f /etc/systemd/system/pgsafe-backup-* /etc/postgresql/16/main/conf.d/99-pgsafe.conf
+sudo systemctl daemon-reload
+
+# 4. Generate plan - must contain package.install AND pgbackrest.default_config_remove
+set +e
+p9_plan_json=$(sudo -u postgres "$PGSAFE_BIN" plan --repo-type=posix --posix-path=/var/lib/pgbackrest --json)
+p9_plan_exit=$?
+set -e
+
+if [[ $p9_plan_exit -ne 0 ]]; then
+    echo "FAILED [Phase 9]: expected plan exit 0 on absent package, got $p9_plan_exit: $p9_plan_json"
+    exit 1
+fi
+
+p9_pkg_op=$(json_val "$p9_plan_json" '.operations[] | select(.kind == "package.install") | .id')
+if [[ -z "$p9_pkg_op" || "$p9_pkg_op" == "null" ]]; then
+    echo "FAILED [Phase 9]: expected package.install operation in plan when pgbackrest is absent: $p9_plan_json"
+    exit 1
+fi
+
+p9_clean_op=$(json_val "$p9_plan_json" '.operations[] | select(.kind == "pgbackrest.default_config_remove") | .id')
+if [[ -z "$p9_clean_op" || "$p9_clean_op" == "null" ]]; then
+    echo "FAILED [Phase 9]: expected pgbackrest.default_config_remove operation in plan when pgbackrest is absent: $p9_plan_json"
+    exit 1
+fi
+
+echo "$p9_plan_json" > /tmp/p9_plan.json
+
+# 5. Apply plan - must execute package.install and explicit default_config_remove via production runner and converge
+set +e
+p9_apply_json=$(sudo "$PGSAFE_BIN" apply --plan /tmp/p9_plan.json --json)
+p9_apply_exit=$?
+set -e
+sudo rm -f /tmp/p9_plan.json
+
+if [[ $p9_apply_exit -ne 0 ]]; then
+    echo "FAILED [Phase 9]: expected apply exit 0 on absent package, got $p9_apply_exit: $p9_apply_json"
+    exit 1
+fi
+
+p9_apply_status=$(json_val "$p9_apply_json" '.status')
+p9_apply_config=$(json_val "$p9_apply_json" '.configuration_status')
+if [[ "$p9_apply_status" != "converged" || "$p9_apply_config" != "converged" ]]; then
+    echo "FAILED [Phase 9]: apply did not converge (status=$p9_apply_status, config=$p9_apply_config): $p9_apply_json"
+    exit 1
+fi
+
+p9_apply_pkg_status=$(json_val "$p9_apply_json" '.operations[] | select(.id == "install_pgbackrest") | .status')
+if [[ "$p9_apply_pkg_status" != "applied" ]]; then
+    echo "FAILED [Phase 9]: expected install_pgbackrest status 'applied', got '$p9_apply_pkg_status'"
+    exit 1
+fi
+
+p9_apply_clean_status=$(json_val "$p9_apply_json" '.operations[] | select(.id == "remove_default_pgbackrest_conf") | .status')
+if [[ "$p9_apply_clean_status" != "applied" ]]; then
+    echo "FAILED [Phase 9]: expected remove_default_pgbackrest_conf status 'applied', got '$p9_apply_clean_status'"
+    exit 1
+fi
+
+# Explicitly verify /etc/pgbackrest.conf is absent after apply
+if [[ -f /etc/pgbackrest.conf ]]; then
+    echo "FAILED [Phase 9]: /etc/pgbackrest.conf still exists on disk after apply!"
+    exit 1
+fi
+
+# 6. Assert pgbackrest is now installed and operational
+set +e
+p9_verify_dpkg=$(dpkg -s pgbackrest 2>&1)
+p9_verify_exit=$?
+set -e
+
+if [[ $p9_verify_exit -ne 0 ]]; then
+    echo "FAILED [Phase 9]: pgbackrest is not installed after apply: $p9_verify_dpkg"
+    exit 1
+fi
+if ! echo "$p9_verify_dpkg" | grep -q "Status: install ok installed"; then
+    echo "FAILED [Phase 9]: pgbackrest Status is not 'install ok installed': $p9_verify_dpkg"
+    exit 1
+fi
+
+# 7. Test crash-resume recovery scenario (crash after package install, before cleanup):
+# 7.1 Purge package again and clean all configs
+sudo apt-get remove --purge -y pgbackrest
+sudo rm -rf /etc/pgbackrest /var/lib/pgbackrest
+sudo systemctl stop pgsafe-backup-full.timer pgsafe-backup-diff.timer pgsafe-backup-full.service pgsafe-backup-diff.service 2>/dev/null || true
+sudo rm -f /etc/systemd/system/pgsafe-backup-* /etc/postgresql/16/main/conf.d/99-pgsafe.conf
+sudo systemctl daemon-reload
+
+# 7.2 Generate plan when package is absent (plan has package.install and remove_default_pgbackrest_conf)
+p9_crash_plan=$(sudo -u postgres "$PGSAFE_BIN" plan --repo-type=posix --posix-path=/var/lib/pgbackrest --json)
+echo "$p9_crash_plan" > /tmp/p9_crash_plan.json
+
+# 7.3 Simulate crash: manually execute apt-get install (creating default /etc/pgbackrest.conf)
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" pgbackrest
+if [[ ! -f /etc/pgbackrest.conf ]]; then
+    echo "FAILED [Phase 9]: expected /etc/pgbackrest.conf to exist after apt-get install"
+    exit 1
+fi
+
+# 7.4 Resume apply with the ORIGINAL plan!
+p9_resume_apply=$(sudo "$PGSAFE_BIN" apply --plan /tmp/p9_crash_plan.json --json)
+sudo rm -f /tmp/p9_crash_plan.json
+
+p9_res_status=$(json_val "$p9_resume_apply" '.status')
+p9_res_config=$(json_val "$p9_resume_apply" '.configuration_status')
+if [[ "$p9_res_status" != "converged" || "$p9_res_config" != "converged" ]]; then
+    echo "FAILED [Phase 9]: resumed apply did not converge (status=$p9_res_status, config=$p9_res_config): $p9_resume_apply"
+    exit 1
+fi
+
+# Assert install_pgbackrest was already_satisfied
+p9_res_pkg_status=$(json_val "$p9_resume_apply" '.operations[] | select(.id == "install_pgbackrest") | .status')
+if [[ "$p9_res_pkg_status" != "already_satisfied" ]]; then
+    echo "FAILED [Phase 9]: expected resumed install_pgbackrest to be 'already_satisfied', got '$p9_res_pkg_status'"
+    exit 1
+fi
+
+# Assert remove_default_pgbackrest_conf was applied
+p9_res_clean_status=$(json_val "$p9_resume_apply" '.operations[] | select(.id == "remove_default_pgbackrest_conf") | .status')
+if [[ "$p9_res_clean_status" != "applied" ]]; then
+    echo "FAILED [Phase 9]: expected resumed remove_default_pgbackrest_conf to be 'applied', got '$p9_res_clean_status'"
+    exit 1
+fi
+
+# Assert /etc/pgbackrest.conf was deleted
+if [[ -f /etc/pgbackrest.conf ]]; then
+    echo "FAILED [Phase 9]: /etc/pgbackrest.conf still exists on disk after resumed apply!"
+    exit 1
+fi
+
+# 7.5 Idempotent Re-plan: verify 0 operations after crash resume
+p9_post_replan=$(sudo -u postgres "$PGSAFE_BIN" plan --repo-type=posix --posix-path=/var/lib/pgbackrest --json)
+p9_post_replan_ops=$(json_val "$p9_post_replan" '.operations | length')
+if [[ "$p9_post_replan_ops" -ne 0 ]]; then
+    echo "FAILED [Phase 9]: expected 0 operations on post-resume replan, got $p9_post_replan_ops: $p9_post_replan"
+    exit 1
+fi
+
+echo "✓ Phase 9 passed: clean-host package absence correctly planned, installed, verified, explicit cleanup proven, and crash-resume converged."
+
 echo "================================================================="
-echo "ALL E2E SCENARIOS (M1 DOCTOR, M2 PLAN, M3 APPLY, M4 BACKUP, M5 DRILL) PASSED!"
+echo "ALL E2E SCENARIOS (M1 DOCTOR, M2 PLAN, M3 APPLY, M4 BACKUP, M5 DRILL, PKG ABSENT) PASSED!"
 echo "================================================================="

@@ -18,6 +18,7 @@ func validTarget() domain.ClusterIdentifier {
 		ClusterName:      "main",
 		ServiceUnit:      "postgresql@16-main.service",
 		SystemIdentifier: "1234567890",
+		DataDirectory:    "/var/lib/postgresql/16/main",
 		SocketDirectory:  "/var/run/postgresql",
 		Port:             5432,
 		ClusterUser:      "postgres",

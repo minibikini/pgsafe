@@ -2,6 +2,8 @@ package executor_test
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -10,14 +12,19 @@ import (
 	"github.com/minibikini/pgsafe/internal/domain"
 	"github.com/minibikini/pgsafe/internal/exec"
 	"github.com/minibikini/pgsafe/internal/executor"
+	"github.com/minibikini/pgsafe/internal/planner"
 	"github.com/minibikini/pgsafe/internal/postgres"
 )
 
 type fakeRunner struct {
-	runFn func(ctx context.Context, name string, args ...string) (exec.CommandResult, error)
+	runFn      func(ctx context.Context, name string, args ...string) (exec.CommandResult, error)
+	lookPathFn func(file string) (string, error)
 }
 
 func (f *fakeRunner) LookPath(file string) (string, error) {
+	if f.lookPathFn != nil {
+		return f.lookPathFn(file)
+	}
 	return "/usr/bin/" + file, nil
 }
 
@@ -156,7 +163,7 @@ func TestExecutor_TargetIdentityMismatch_BlocksApply(t *testing.T) {
 				MajorVersion:     16,
 				ClusterName:      "main",
 				ServiceUnit:      "postgresql@16-main.service",
-				SystemIdentifier: "DIFFERENT_SYSTEM_ID",
+				SystemIdentifier: "2222222222222222222",
 			},
 		},
 	}
@@ -172,7 +179,10 @@ func TestExecutor_TargetIdentityMismatch_BlocksApply(t *testing.T) {
 			MajorVersion:     16,
 			ClusterName:      "main",
 			ServiceUnit:      "postgresql@16-main.service",
-			SystemIdentifier: "EXPECTED_SYSTEM_ID",
+			SystemIdentifier: "1111111111111111111",
+			DataDirectory:    "/var/lib/postgresql/16/main",
+			SocketDirectory:  "/var/run/postgresql",
+			Port:             5432,
 			ClusterUser:      "postgres",
 		},
 		PostgresPostcondition:   defaultTestPostcondition(),
@@ -223,6 +233,10 @@ func TestExecutor_DryRun_NoMutations(t *testing.T) {
 				ClusterName:      "main",
 				ServiceUnit:      "postgresql@16-main.service",
 				SystemIdentifier: "1234567890",
+				DataDirectory:    "/var/lib/postgresql/16/main",
+				SocketDirectory:  "/var/run/postgresql",
+				Port:             5432,
+				ClusterUser:      "postgres",
 			},
 		},
 	}
@@ -239,6 +253,9 @@ func TestExecutor_DryRun_NoMutations(t *testing.T) {
 			ClusterName:      "main",
 			ServiceUnit:      "postgresql@16-main.service",
 			SystemIdentifier: "1234567890",
+			DataDirectory:    "/var/lib/postgresql/16/main",
+			SocketDirectory:  "/var/run/postgresql",
+			Port:             5432,
 			ClusterUser:      "postgres",
 		},
 		PostgresPostcondition:   defaultTestPostcondition(),
@@ -260,8 +277,11 @@ func TestExecutor_DryRun_NoMutations(t *testing.T) {
 		t.Fatalf("unexpected error on dry-run: %v", err)
 	}
 
-	if report.Status != executor.ApplyStatusConverged {
-		t.Errorf("expected status converged on valid dry-run, got: %s", report.Status)
+	if report.Status != executor.ApplyStatusDryRun {
+		t.Errorf("expected status dry_run on valid dry-run with operations, got: %s", report.Status)
+	}
+	if report.ConfigurationStatus != "unapplied" {
+		t.Errorf("expected configuration_status unapplied, got: %s", report.ConfigurationStatus)
 	}
 	if report.MutationStarted {
 		t.Errorf("expected MutationStarted=false on dry-run")
@@ -388,22 +408,50 @@ func (m *mockFileSettingsRows) Scan(dest ...any) error {
 
 
 func TestExecutor_PostApplyVerification_Shadowed_FailsWithPartialStatus(t *testing.T) {
+	tempDir := t.TempDir()
+	origPgDir := domain.PostgresConfigBaseDir
+	domain.PostgresConfigBaseDir = tempDir
+	defer func() { domain.PostgresConfigBaseDir = origPgDir }()
+
+	origConf := domain.ManagedConfFilePath
+	domain.ManagedConfFilePath = filepath.Join(tempDir, "pgsafe.conf")
+	defer func() { domain.ManagedConfFilePath = origConf }()
+
+	origSysd := executor.SystemdUnitsDir
+	executor.SystemdUnitsDir = tempDir
+	defer func() { executor.SystemdUnitsDir = origSysd }()
+
 	target := domain.ClusterIdentifier{
 		MajorVersion:     16,
 		ClusterName:      "main",
 		ServiceUnit:      "postgresql@16-main.service",
 		SystemIdentifier: "1234567890",
+		DataDirectory:    "/var/lib/postgresql/16/main",
 		SocketDirectory:  "/var/run/postgresql",
 		Port:             5432,
 		ClusterUser:      "postgres",
 	}
 
-	expectedPgConfPath := "/etc/postgresql/16/main/conf.d/99-pgsafe.conf"
+	pgConfDir := filepath.Join(tempDir, "16", "main", "conf.d")
+	_ = os.MkdirAll(pgConfDir, 0755)
+	expectedPgConfPath := filepath.Join(pgConfDir, "99-pgsafe.conf")
+	_ = os.WriteFile(expectedPgConfPath, []byte(planner.GeneratePostgresConf("main")), 0640)
+
+	// Write repo conf
+	_ = os.WriteFile(domain.ManagedConfFilePath, []byte(planner.GeneratePgBackRestConfFromPostcondition(defaultTestRepoPostcondition(), target)), 0640)
+
+	// Write 4 systemd units
+	stanza := "main"
+	_ = os.WriteFile(filepath.Join(tempDir, "pgsafe-backup-full.service"), []byte(planner.GenerateBackupServiceContent(stanza, "full")), 0644)
+	_ = os.WriteFile(filepath.Join(tempDir, "pgsafe-backup-diff.service"), []byte(planner.GenerateBackupServiceContent(stanza, "diff")), 0644)
+	_ = os.WriteFile(filepath.Join(tempDir, "pgsafe-backup-full.timer"), []byte(planner.GenerateBackupTimerContent(stanza, "full", defaultTestSchedulePostcondition().FullOnCalendar)), 0644)
+	_ = os.WriteFile(filepath.Join(tempDir, "pgsafe-backup-diff.timer"), []byte(planner.GenerateBackupTimerContent(stanza, "diff", defaultTestSchedulePostcondition().DiffOnCalendar)), 0644)
+
 	mockC := &mockConn{
 		entries: []postgres.FileSettingEntry{
-			{Name: "wal_level", SourceFile: expectedPgConfPath, SeqNo: 1, Applied: true},
-			{Name: "archive_mode", SourceFile: expectedPgConfPath, SeqNo: 2, Applied: true},
-			{Name: "archive_command", SourceFile: expectedPgConfPath, SeqNo: 3, Applied: true},
+			{Name: "wal_level", Setting: "replica", SourceFile: expectedPgConfPath, SeqNo: 1, Applied: true},
+			{Name: "archive_mode", Setting: "on", SourceFile: expectedPgConfPath, SeqNo: 2, Applied: true},
+			{Name: "archive_command", Setting: planner.GenerateArchiveCommand("main"), SourceFile: expectedPgConfPath, SeqNo: 3, Applied: true},
 		},
 	}
 
@@ -416,6 +464,10 @@ func TestExecutor_PostApplyVerification_Shadowed_FailsWithPartialStatus(t *testi
 				ClusterName:      "main",
 				ServiceUnit:      "postgresql@16-main.service",
 				SystemIdentifier: "1234567890",
+				DataDirectory:    "/var/lib/postgresql/16/main",
+				SocketDirectory:  "/var/run/postgresql",
+				Port:             5432,
+				ClusterUser:      "postgres",
 				SettingSources: map[string]domain.SettingSourceFact{
 					"wal_level":       {Source: "configuration file", SourceFile: "/etc/postgresql/16/main/postgresql.auto.conf"}, // Shadowed by auto.conf!
 					"archive_mode":    {Source: "configuration file", SourceFile: expectedPgConfPath},
@@ -426,17 +478,45 @@ func TestExecutor_PostApplyVerification_Shadowed_FailsWithPartialStatus(t *testi
 	}
 
 	execEngine := &executor.Executor{
-		Runner:     &fakeRunner{},
+		Runner: &fakeRunner{
+			runFn: func(ctx context.Context, name string, args ...string) (exec.CommandResult, error) {
+				if name == "runuser" {
+					return exec.CommandResult{ExitCode: 0, Stdout: []byte(`[{"name":"main","status":{"code":0},"db":[{"id":1,"system-id":` + target.SystemIdentifier + `}]}]`)}, nil
+				}
+				if name == "dpkg" {
+					return exec.CommandResult{ExitCode: 0, Stdout: []byte("Status: install ok installed\n")}, nil
+				}
+				if name == "systemctl" {
+					if len(args) > 1 && args[0] == "show" {
+						return exec.CommandResult{
+							ExitCode: 0,
+							Stdout:   []byte("FragmentPath=" + filepath.Join(tempDir, args[1]) + "\nDropInPaths=\n"),
+						}, nil
+					}
+					if len(args) > 1 && args[0] == "is-enabled" {
+						return exec.CommandResult{ExitCode: 0, Stdout: []byte("enabled\n")}, nil
+					}
+					if len(args) > 1 && args[0] == "is-active" {
+						return exec.CommandResult{ExitCode: 0, Stdout: []byte("active\n")}, nil
+					}
+				}
+				return exec.CommandResult{ExitCode: 0}, nil
+			},
+		},
 		Discoverer: disc,
 		Connector: func(ctx context.Context, connString string) (postgres.Connection, error) {
 			return mockC, nil
 		},
 	}
+	executor.MockTestIdentity(execEngine)
+
+	post := defaultTestPostcondition()
+	post.ConfigPath = expectedPgConfPath
 
 	doc := domain.PlanDocument{
 		SchemaVersion:           2,
 		TargetCluster:           target,
-		PostgresPostcondition:   defaultTestPostcondition(),
+		PostgresPostcondition:   post,
 		RepositoryPostcondition: defaultTestRepoPostcondition(),
 		SchedulePostcondition:   defaultTestSchedulePostcondition(),
 		Operations: []domain.Operation{

@@ -16,6 +16,7 @@ const (
 	ApplyStatusPartial   ApplyStatus = "partial"
 	ApplyStatusBlocked   ApplyStatus = "blocked"
 	ApplyStatusFailed    ApplyStatus = "failed"
+	ApplyStatusDryRun    ApplyStatus = "dry_run"
 )
 
 type OperationExecutionStatus string
@@ -63,17 +64,25 @@ type ApplyReport struct {
 func CalculatePlanID(doc domain.PlanDocument) string {
 	// Canonical plan ID is SHA-256 of deterministic fields
 	type CanonicalPlan struct {
-		TargetCluster   domain.ClusterIdentifier `json:"target_cluster"`
-		RequiresRestart bool                     `json:"requires_restart"`
-		RequiresReload  bool                     `json:"requires_reload"`
-		Operations      []domain.Operation       `json:"operations"`
+		SchemaVersion           int                            `json:"schema_version"`
+		TargetCluster           domain.ClusterIdentifier       `json:"target_cluster"`
+		RequiresRestart         bool                           `json:"requires_restart"`
+		RequiresReload          bool                           `json:"requires_reload"`
+		PostgresPostcondition   *domain.PostgresPostcondition   `json:"postgres_postcondition,omitempty"`
+		RepositoryPostcondition *domain.RepositoryPostcondition `json:"repository_postcondition,omitempty"`
+		SchedulePostcondition   *domain.SchedulePostcondition   `json:"schedule_postcondition,omitempty"`
+		Operations              []domain.Operation             `json:"operations"`
 	}
 
 	cp := CanonicalPlan{
-		TargetCluster:   doc.TargetCluster,
-		RequiresRestart: doc.RequiresRestart,
-		RequiresReload:  doc.RequiresReload,
-		Operations:      doc.Operations,
+		SchemaVersion:           doc.SchemaVersion,
+		TargetCluster:           doc.TargetCluster,
+		RequiresRestart:         doc.RequiresRestart,
+		RequiresReload:          doc.RequiresReload,
+		PostgresPostcondition:   doc.PostgresPostcondition,
+		RepositoryPostcondition: doc.RepositoryPostcondition,
+		SchedulePostcondition:   doc.SchedulePostcondition,
+		Operations:              doc.Operations,
 	}
 
 	data, err := json.Marshal(cp)

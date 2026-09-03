@@ -2,6 +2,7 @@ package planner_test
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/minibikini/pgsafe/internal/domain"
@@ -112,6 +113,7 @@ func TestPlanner_UnconfiguredToDesired_S3_Shared(t *testing.T) {
 
 	expectedOpIDs := []string{
 		"install_pgbackrest",
+		"remove_default_pgbackrest_conf",
 		"write_postgres_conf",
 		"write_pgbackrest_conf",
 		"materialize_pgsafe_secrets",
@@ -894,5 +896,48 @@ func TestPlanner_UnsupportedOS(t *testing.T) {
 	var opErr *domain.OpError
 	if !errors.As(err, &opErr) || opErr.Code != "unsupported_os" {
 		t.Errorf("expected error code unsupported_os, got: %v", err)
+	}
+}
+
+func TestPlanner_DefaultConfigInspectionError_BlocksPlanning(t *testing.T) {
+	p := planner.NewPlanner()
+
+	state := domain.PlanningState{
+		Recovery: domain.Facts{
+			Postgres: domain.PostgresFacts{
+				Running:          true,
+				Inspectable:      true,
+				Version:          "16.1",
+				MajorVersion:     16,
+				ConfigFile:       "/etc/postgresql/16/main/postgresql.conf",
+				ClusterName:      "main",
+				ServiceUnit:      "postgresql@16-main.service",
+				SystemIdentifier: "1234567890",
+			},
+		},
+		Host: domain.HostFacts{
+			OSFamily: "debian",
+			ConfigState: domain.ConfigState{
+				InspectionError: fmt.Sprintf("cannot inspect default pgBackRest config %s: permission denied", domain.DefaultPgBackRestConfPath),
+			},
+		},
+	}
+
+	cfg := domain.DesiredConfig{
+		Stanza: "main",
+		Repository: domain.RepositoryConfig{
+			Type:      domain.RepoTypePosix,
+			PosixPath: "/var/lib/pgbackrest",
+		},
+	}
+
+	_, err := p.Plan(state, cfg)
+	if err == nil {
+		t.Fatalf("expected planning to fail when default config inspection error is present")
+	}
+
+	var opErr *domain.OpError
+	if !errors.As(err, &opErr) || opErr.Code != "config_inspection_failed" {
+		t.Fatalf("expected config_inspection_failed, got: %v", err)
 	}
 }

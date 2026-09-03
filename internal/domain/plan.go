@@ -3,24 +3,27 @@ package domain
 import "time"
 
 var (
-	ManagedConfFilePath    = "/etc/pgbackrest/conf.d/pgsafe.conf"
-	ManagedSecretsFilePath = "/etc/pgbackrest/conf.d/pgsafe-secrets.conf"
+	PostgresConfigBaseDir     = "/etc/postgresql"
+	ManagedConfFilePath       = "/etc/pgbackrest/conf.d/pgsafe.conf"
+	ManagedSecretsFilePath    = "/etc/pgbackrest/conf.d/pgsafe-secrets.conf"
+	DefaultPgBackRestConfPath = "/etc/pgbackrest.conf"
 )
 
 type OperationKind string
 
 const (
-	OpPackageInstall         OperationKind = "package.install"
-	OpPostgresConfigWrite    OperationKind = "postgres.config_write"
-	OpFileWrite              OperationKind = "file.write"
-	OpSecretMaterialize      OperationKind = "secret.materialize"
-	OpSecretRemove           OperationKind = "secret.remove"
-	OpStanzaCreate           OperationKind = "pgbackrest.stanza_create"
-	OpSystemdUnitWrite       OperationKind = "systemd.unit_write"
-	OpSystemdDaemonReload    OperationKind = "systemd.daemon_reload"
-	OpSystemdUnitEnableStart OperationKind = "systemd.unit_enable_start"
-	OpServiceRestart         OperationKind = "service.restart"
-	OpServiceReload          OperationKind = "service.reload"
+	OpPackageInstall                 OperationKind = "package.install"
+	OpPgBackRestDefaultConfigRemove  OperationKind = "pgbackrest.default_config_remove"
+	OpPostgresConfigWrite            OperationKind = "postgres.config_write"
+	OpFileWrite                      OperationKind = "file.write"
+	OpSecretMaterialize              OperationKind = "secret.materialize"
+	OpSecretRemove                   OperationKind = "secret.remove"
+	OpStanzaCreate                   OperationKind = "pgbackrest.stanza_create"
+	OpSystemdUnitWrite               OperationKind = "systemd.unit_write"
+	OpSystemdDaemonReload            OperationKind = "systemd.daemon_reload"
+	OpSystemdUnitEnableStart         OperationKind = "systemd.unit_enable_start"
+	OpServiceRestart                 OperationKind = "service.restart"
+	OpServiceReload                  OperationKind = "service.reload"
 )
 
 type OperationCategory string
@@ -137,6 +140,10 @@ type SystemdOperation struct {
 	Before       FileState `json:"before,omitempty"`
 }
 
+type DefaultConfigRemoveOperation struct {
+	Path string `json:"path"`
+}
+
 type ServiceOperation struct {
 	ServiceName string `json:"service_name"`           // e.g. "postgresql@16-main.service"
 	ClusterName string `json:"cluster_name,omitempty"` // e.g. "16/main"
@@ -144,21 +151,22 @@ type ServiceOperation struct {
 }
 
 type Operation struct {
-	ID                string                      `json:"id"`
-	Kind              OperationKind               `json:"kind"`
-	Category          OperationCategory           `json:"category"`
-	Action            OperationAction             `json:"action"`
-	Summary           string                      `json:"summary"`
-	RequiresRestart   bool                        `json:"requires_restart,omitempty"`
-	RequiresReload    bool                        `json:"requires_reload,omitempty"`
-	Package           *PackageOperation           `json:"package,omitempty"`
-	PostgresConfig    *PostgresConfigOperation    `json:"postgres_config,omitempty"`
-	File              *FileOperation              `json:"file,omitempty"`
-	SecretMaterialize *SecretMaterializeOperation `json:"secret_materialize,omitempty"`
-	SecretRemove      *SecretRemoveOperation      `json:"secret_remove,omitempty"`
-	Stanza            *StanzaOperation            `json:"stanza,omitempty"`
-	Systemd           *SystemdOperation           `json:"systemd,omitempty"`
-	Service           *ServiceOperation           `json:"service,omitempty"`
+	ID                  string                        `json:"id"`
+	Kind                OperationKind                 `json:"kind"`
+	Category            OperationCategory             `json:"category"`
+	Action              OperationAction               `json:"action"`
+	Summary             string                        `json:"summary"`
+	RequiresRestart     bool                          `json:"requires_restart,omitempty"`
+	RequiresReload      bool                          `json:"requires_reload,omitempty"`
+	Package             *PackageOperation             `json:"package,omitempty"`
+	DefaultConfigRemove *DefaultConfigRemoveOperation `json:"default_config_remove,omitempty"`
+	PostgresConfig      *PostgresConfigOperation      `json:"postgres_config,omitempty"`
+	File                *FileOperation                `json:"file,omitempty"`
+	SecretMaterialize   *SecretMaterializeOperation   `json:"secret_materialize,omitempty"`
+	SecretRemove        *SecretRemoveOperation        `json:"secret_remove,omitempty"`
+	Stanza              *StanzaOperation              `json:"stanza,omitempty"`
+	Systemd             *SystemdOperation             `json:"systemd,omitempty"`
+	Service             *ServiceOperation             `json:"service,omitempty"`
 }
 
 type RepositoryType string
@@ -203,6 +211,8 @@ type DesiredConfig struct {
 type ConfigState struct {
 	ManagedFileExists bool              `json:"managed_file_exists"`
 	ManagedFilePath   string            `json:"managed_file_path"`
+	DefaultFileExists bool              `json:"default_file_exists"`
+	DefaultFilePath   string            `json:"default_file_path,omitempty"`
 	ManagedContent    string            `json:"managed_content,omitempty"`
 	ManagedHash       string            `json:"managed_hash,omitempty"`
 	Owner             string            `json:"owner,omitempty"`
@@ -255,6 +265,9 @@ type UnitState struct {
 	Active          bool   `json:"active"`
 	Content         string `json:"content,omitempty"`
 	Hash            string `json:"hash,omitempty"`
+	Owner           string `json:"owner,omitempty"`
+	Group           string `json:"group,omitempty"`
+	Permissions     string `json:"permissions,omitempty"`
 	InspectionError string `json:"inspection_error,omitempty"`
 }
 
@@ -303,11 +316,13 @@ type PostgresPostcondition struct {
 }
 
 type S3Postcondition struct {
-	Bucket   string     `json:"bucket"`
-	Region   string     `json:"region"`
-	Endpoint string     `json:"endpoint,omitempty"`
-	Prefix   string     `json:"prefix,omitempty"`
-	Auth     S3AuthType `json:"auth"`
+	Bucket            string     `json:"bucket"`
+	Region            string     `json:"region"`
+	Endpoint          string     `json:"endpoint,omitempty"`
+	Prefix            string     `json:"prefix,omitempty"`
+	Auth              S3AuthType `json:"auth"`
+	KeyFingerprint    string     `json:"key_fingerprint,omitempty"`
+	SecretFingerprint string     `json:"secret_fingerprint,omitempty"`
 }
 
 type RepositoryPostcondition struct {

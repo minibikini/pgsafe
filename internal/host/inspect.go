@@ -38,6 +38,12 @@ func (h *Inspector) Inspect(ctx context.Context, managedConfPath string, repoCfg
 		managedConfPath = domain.ManagedConfFilePath
 	}
 	facts.ConfigState.ManagedFilePath = managedConfPath
+	facts.ConfigState.DefaultFilePath = domain.DefaultPgBackRestConfPath
+	if exists, _, _, _, _, _, err := inspectFile(domain.DefaultPgBackRestConfPath); err != nil {
+		facts.ConfigState.InspectionError = fmt.Sprintf("cannot inspect default pgBackRest config %s: %v", domain.DefaultPgBackRestConfPath, err)
+	} else {
+		facts.ConfigState.DefaultFileExists = exists
+	}
 	facts.SecretConfigState.Path = domain.ManagedSecretsFilePath
 
 	// 1. Inspect managed config file (/etc/pgbackrest/conf.d/pgsafe.conf)
@@ -241,12 +247,16 @@ func inspectUnit(ctx context.Context, runner exec.CommandRunner, unitName string
 	}
 
 	for _, p := range paths {
-		if content, err := os.ReadFile(p); err == nil {
+		exists, content, hash, owner, group, perms, err := inspectFile(p)
+		if exists && err == nil {
 			state.Exists = true
-			state.Content = string(content)
-			state.Hash = hashString(string(content))
+			state.Content = content
+			state.Hash = hash
+			state.Owner = owner
+			state.Group = group
+			state.Permissions = perms
 			break
-		} else if !os.IsNotExist(err) {
+		} else if err != nil && !os.IsNotExist(err) {
 			state.InspectionError = fmt.Sprintf("error reading unit %s: %v", p, err)
 			return state
 		}
@@ -257,9 +267,9 @@ func inspectUnit(ctx context.Context, runner exec.CommandRunner, unitName string
 		res, err := runner.Run(ctx, "systemctl", "is-active", unitName)
 		outActive := strings.TrimSpace(string(res.Stdout))
 		switch outActive {
-		case "active":
+		case "active", "reloading":
 			state.Active = true
-		case "inactive", "failed", "deactivating", "unknown":
+		case "inactive", "failed", "activating", "deactivating", "unknown", "maintenance":
 			state.Active = false
 		default:
 			state.InspectionError = fmt.Sprintf("unexpected systemctl is-active %s output %q (err: %v)", unitName, outActive, err)
@@ -270,9 +280,9 @@ func inspectUnit(ctx context.Context, runner exec.CommandRunner, unitName string
 		res, err = runner.Run(ctx, "systemctl", "is-enabled", unitName)
 		outEnabled := strings.TrimSpace(string(res.Stdout))
 		switch outEnabled {
-		case "enabled":
+		case "enabled", "enabled-runtime":
 			state.Enabled = true
-		case "disabled", "masked", "static", "indirect", "alias", "not-found":
+		case "disabled", "masked", "masked-runtime", "static", "indirect", "alias", "not-found", "generated", "transient":
 			state.Enabled = false
 		default:
 			state.InspectionError = fmt.Sprintf("unexpected systemctl is-enabled %s output %q (err: %v)", unitName, outEnabled, err)
