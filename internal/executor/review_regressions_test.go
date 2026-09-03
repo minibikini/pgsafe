@@ -277,6 +277,140 @@ func TestRegression_PreRestart_SettingCouldNotBeApplied_UnrelatedOrInvalidRefuse
 	}
 }
 
+func TestRegression_OpStanzaCreate_PosixRepoDir_CreationAndImmutability(t *testing.T) {
+	// Case 1: missing POSIX repo dir -> pgsafe creates it with 0750 permissions
+	tmpDir1 := t.TempDir()
+	missingRepoDir := filepath.Join(tmpDir1, "nonexistent", "repo")
+
+	mockRunner := func(tDir string, sysID string) *recordingRunner {
+		var stanzaCreated bool
+		return &recordingRunner{
+			runFn: func(ctx context.Context, name string, args ...string) (exec.CommandResult, error) {
+				if name == "pgbackrest" || (name == "runuser" && len(args) > 0) {
+					for _, a := range args {
+						if a == "stanza-create" {
+							stanzaCreated = true
+							return exec.CommandResult{ExitCode: 0}, nil
+						}
+						if a == "info" {
+							if !stanzaCreated {
+								return exec.CommandResult{ExitCode: 0, Stdout: []byte(`[{"name":"main","status":{"code":1,"message":"stanza not created"}}]`)}, nil
+							}
+							return exec.CommandResult{ExitCode: 0, Stdout: []byte(fmt.Sprintf(`[{"name":"main","status":{"code":0},"db":[{"system-id":%s}]}]`, sysID))}, nil
+						}
+					}
+					return exec.CommandResult{ExitCode: 0}, nil
+				}
+				if name == "systemctl" && len(args) >= 2 {
+					if args[0] == "show" {
+						frag := filepath.Join(tDir, args[1])
+						return exec.CommandResult{ExitCode: 0, Stdout: []byte(fmt.Sprintf("FragmentPath=%s\nDropInPaths=\nNeedDaemonReload=no\n", frag))}, nil
+					}
+					if args[0] == "is-enabled" {
+						return exec.CommandResult{ExitCode: 0, Stdout: []byte("enabled\n")}, nil
+					}
+					if args[0] == "is-active" {
+						return exec.CommandResult{ExitCode: 0, Stdout: []byte("active\n")}, nil
+					}
+				}
+				return exec.CommandResult{ExitCode: 0}, nil
+			},
+		}
+	}
+
+	doc1 := validDoc("main")
+	doc1.RepositoryPostcondition = &domain.RepositoryPostcondition{
+		Stanza:        "main",
+		Type:          domain.RepoTypePosix,
+		PosixPath:     missingRepoDir,
+		RetentionFull: 2,
+		RetentionDiff: 7,
+	}
+	tDir1 := setupMockClusterEnv(t, &doc1)
+	doc1.Operations = []domain.Operation{
+		{
+			ID:       "create_stanza",
+			Kind:     domain.OpStanzaCreate,
+			Category: domain.CategoryRepository,
+			Action:   domain.ActionAdd,
+			Stanza: &domain.StanzaOperation{
+				Stanza:                 "main",
+				TargetSystemIdentifier: doc1.TargetCluster.SystemIdentifier,
+			},
+		},
+	}
+
+	runner1 := mockRunner(tDir1, doc1.TargetCluster.SystemIdentifier)
+	engine1 := newTestExecutorWithDiscoverer(runner1, doc1)
+
+	rep1, err1 := engine1.Execute(context.Background(), doc1, executor.ExecuteOptions{})
+	if err1 != nil {
+		t.Fatalf("unexpected error executing stanza create for missing repo dir: %v", err1)
+	}
+	if rep1.Status != executor.ApplyStatusConverged {
+		t.Fatalf("expected converged status, got %s", rep1.Status)
+	}
+
+	info1, err := os.Stat(missingRepoDir)
+	if err != nil {
+		t.Fatalf("expected repo dir to be created: %v", err)
+	}
+	if info1.Mode().Perm() != 0750 {
+		t.Errorf("expected 0750 permissions, got %04o", info1.Mode().Perm())
+	}
+
+	// Case 2: pre-existing POSIX repo dir with custom mode (e.g. 0770) -> metadata must NOT be mutated
+	tmpDir2 := t.TempDir()
+	existingRepoDir := filepath.Join(tmpDir2, "existing_repo")
+	if err := os.MkdirAll(existingRepoDir, 0770); err != nil {
+		t.Fatalf("failed creating existing repo dir: %v", err)
+	}
+	if err := os.Chmod(existingRepoDir, 0770); err != nil {
+		t.Fatalf("failed setting existing repo dir mode: %v", err)
+	}
+
+	doc2 := validDoc("main")
+	doc2.RepositoryPostcondition = &domain.RepositoryPostcondition{
+		Stanza:        "main",
+		Type:          domain.RepoTypePosix,
+		PosixPath:     existingRepoDir,
+		RetentionFull: 2,
+		RetentionDiff: 7,
+	}
+	tDir2 := setupMockClusterEnv(t, &doc2)
+	doc2.Operations = []domain.Operation{
+		{
+			ID:       "create_stanza",
+			Kind:     domain.OpStanzaCreate,
+			Category: domain.CategoryRepository,
+			Action:   domain.ActionAdd,
+			Stanza: &domain.StanzaOperation{
+				Stanza:                 "main",
+				TargetSystemIdentifier: doc2.TargetCluster.SystemIdentifier,
+			},
+		},
+	}
+
+	runner2 := mockRunner(tDir2, doc2.TargetCluster.SystemIdentifier)
+	engine2 := newTestExecutorWithDiscoverer(runner2, doc2)
+
+	rep2, err2 := engine2.Execute(context.Background(), doc2, executor.ExecuteOptions{})
+	if err2 != nil {
+		t.Fatalf("unexpected error executing stanza create for existing repo dir: %v", err2)
+	}
+	if rep2.Status != executor.ApplyStatusConverged {
+		t.Fatalf("expected converged status, got %s", rep2.Status)
+	}
+
+	info2, err := os.Stat(existingRepoDir)
+	if err != nil {
+		t.Fatalf("failed statting existing repo dir: %v", err)
+	}
+	if info2.Mode().Perm() != 0770 {
+		t.Errorf("expected existing repo dir permissions 0770 to remain untouched, got %04o", info2.Mode().Perm())
+	}
+}
+
 // R3: Stanza evaluator typed JSON parsing, empty repo handling, and fail-closed errors
 func TestRegression_R3_Stanza_TypedJSON(t *testing.T) {
 	doc := validDoc("main")

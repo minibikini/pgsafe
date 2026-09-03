@@ -563,6 +563,40 @@ func (e *Executor) executeOperation(ctx context.Context, op domain.Operation, do
 		}
 
 	case domain.OpStanzaCreate:
+		if doc.RepositoryPostcondition != nil && doc.RepositoryPostcondition.Type == domain.RepoTypePosix && doc.RepositoryPostcondition.PosixPath != "" {
+			repoDir := doc.RepositoryPostcondition.PosixPath
+			// Only create and configure directory if it does NOT already exist.
+			// Pre-existing directories must NEVER have their ownership or mode mutated.
+			if _, statErr := os.Stat(repoDir); os.IsNotExist(statErr) {
+				if os.Geteuid() == 0 || !strings.HasPrefix(repoDir, "/var/lib/") {
+					clusterUser := doc.TargetCluster.ClusterUser
+					if clusterUser == "" {
+						clusterUser = "postgres"
+					}
+					if err := os.MkdirAll(repoDir, 0750); err != nil {
+						return &ApplyError{
+							Code:    "stanza_create_failed",
+							Message: fmt.Sprintf("failed to create posix repository directory %s", repoDir),
+							Detail:  err.Error(),
+						}
+					}
+					lookupUID := e.LookupUID
+					if lookupUID == nil {
+						lookupUID = DefaultLookupUID
+					}
+					lookupGID := e.LookupGID
+					if lookupGID == nil {
+						lookupGID = DefaultLookupGID
+					}
+					uid, _ := lookupUID(clusterUser)
+					gid, _ := lookupGID(clusterUser)
+					if uid != -1 && gid != -1 {
+						_ = ChownFunc(repoDir, uid, gid)
+					}
+					_ = os.Chmod(repoDir, 0750)
+				}
+			}
+		}
 		res, err := e.Runner.Run(ctx, "runuser", "-u", "postgres", "--", "pgbackrest", "--stanza="+op.Stanza.Stanza, "stanza-create")
 		if err != nil || res.ExitCode != 0 {
 			return &ApplyError{

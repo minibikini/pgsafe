@@ -37,7 +37,9 @@
 ## Installation & Building
 
 ### Prerequisites
+- Debian 12+ or Ubuntu 22.04+ with systemd and PostgreSQL 15–18
 - Go 1.27+ (or run `mise install`)
+- **Privilege Requirements**: The standard production workflow should be run with `sudo`. Local PostgreSQL connections default to `peer` authentication on Debian/Ubuntu, and `apply` requires root privileges to write configuration files under `/etc`, manage systemd units, and restart services. (The `postgres` user is sufficient for some read-only cluster inspection, but not for `apply` or systemd operations.)
 
 ### Compiling
 ```bash
@@ -55,30 +57,30 @@ mise run build:linux
 ## Standard Workflow
 
 ```bash
-# 1. Diagnose current health and recoverability
-pgsafe doctor
+# 1. Diagnose current health and recoverability (exits 2 UNSAFE on fresh unconfigured cluster)
+sudo pgsafe doctor
 
-# 2. Generate configuration plan for POSIX or S3 repository
-pgsafe plan --repo-type=posix --posix-path=/var/lib/pgbackrest
-# Or for S3:
-# pgsafe plan --repo-type=s3 --s3-bucket=my-backups --s3-endpoint=s3.amazonaws.com --s3-region=us-east-1
+# 2. Preview or save configuration plan for POSIX or S3 repository
+sudo pgsafe plan --repo-type=posix --posix-path=/var/lib/pgbackrest
+# Or save plan document for apply:
+sudo pgsafe plan --repo-type=posix --posix-path=/var/lib/pgbackrest --json > plan.json
 
-# 3. Apply the plan to converge configuration (idempotent, crash-safe CAS)
-pgsafe apply --plan <saved-plan.json>
+# 3. Apply the plan to converge configuration (idempotent, crash-safe CAS, restarts PostgreSQL)
+sudo pgsafe apply plan.json
 # Or direct apply:
-# pgsafe apply --repo-type=posix --posix-path=/var/lib/pgbackrest
+# sudo pgsafe apply --repo-type=posix --posix-path=/var/lib/pgbackrest
 
-# 4. Take an on-demand backup (verifies newly created backup in repository)
-pgsafe backup --type=full
+# 4. Take an on-demand backup (exits 1 DEGRADED: backup exists, but recovery assurance requires a drill)
+sudo pgsafe backup --type=full
 
-# 5. Run an isolated recovery drill to prove bootability and persist trusted evidence (requires root)
+# 5. Run an isolated recovery drill in sandbox to prove bootability (persists trusted evidence, exits 0 SAFE)
 sudo pgsafe drill
 
-# 6. Inspect trustworthy recovery status (can run without root)
-pgsafe status
+# 6. Inspect trustworthy recovery status (exits 0 SAFE)
+sudo pgsafe status
 
-# 7. Safely restore into a separate target directory
-pgsafe restore --target /var/lib/postgresql/restored_data
+# 7. Safely restore into a separate target directory (verifies restored cluster on ephemeral port)
+sudo pgsafe restore --target /var/lib/postgresql/restored_data
 ```
 
 ---
